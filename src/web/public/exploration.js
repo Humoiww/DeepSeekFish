@@ -1,11 +1,14 @@
 'use strict';
 (()=>{
- const dialog=$('exploration-dialog'),numbers=['minMinutes','maxMinutes','probability','maxRunMinutes','runTokens'],checks=['enabled','tiebaPatrol','allowImages','allowPublicPosts'];
+ const dialog=$('exploration-dialog');
+ const numbers=['minMinutes','maxMinutes','probability','maxRunMinutes','runTokens','tiebaPatrolIntervalMinutes','tiebaReplyDelayMinutes'];
+ const checks=['enabled','tiebaPatrol','tiebaReplyWatch','allowTiebaPosts','allowImages','allowPublicPosts'];
  const states={queued:'等待后台接手',running:'进行中',completed:'已完成',paused:'错误',failed:'错误',cancelled:'已停止',interrupted:'进程中断'};
  const errorText=e=>({EXPLORATION_DECISION_STALLED:'模型连续三次没有返回工具调用',EXPLORATION_TIME_BUDGET:'达到本次探索的时长上限',EXPLORATION_TOKEN_BUDGET:'本次探索的 token 额度不足'})[e]||e;
  let poll,dirty=false,loading=false,postHintSaving=false,offset=0,next=null;
  const date=n=>n?new Date(n).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}):'—';
  const fail=e=>$('exploration-error').textContent=e.message;
+ const watchStatus=(enabled,configured,exploring)=>enabled?'已开启':!configured?'已关闭':!exploring?'随自主探索关闭':'等待启用聊天与联网';
  function estimate(){const min=+$('explore-minMinutes').value,max=+$('explore-maxMinutes').value,p=+$('explore-probability').value/100,n=1440/((min+max)/2)*p;$('exploration-estimate').textContent=min>0&&max>=min&&p>=0&&p<=1?'平均约 '+n.toFixed(2)+' 次 / 天，仅为估计；每天不凑数，也不设次数上限。':'请检查间隔与概率。';}
  function history(id){dialog.close();document.dispatchEvent(new CustomEvent('exploration-history',{detail:id}));}
  async function refresh(fill=false){
@@ -17,9 +20,25 @@
    for(const [k,v] of [['后台',online?(s.active?states[s.active.state]:s.settings.enabled?'等待随机刻':'空闲（可手动唤醒）'):'尚未连接 · 设置已保存在数据库'],['随机刻',s.settings.enabled?'开启':'关闭'],['下次检查（香港）',date(s.schedule.next_check)],['最近探索',s.last?date(s.last.started||s.last.created)+' · '+states[s.last.state]:'还没有'],['最近错误',s.lastError?errorText(s.lastError.error)+' · '+date(s.lastError.finished):s.worker?.error||'无']]){const row=node('p');row.append(node('strong','',k+'：'),node('span','',v));box.append(row);}
    $('exploration-run').disabled=!s.settings.owner||!!s.active;$('exploration-cancel').disabled=!s.active;
    if(s.tiebaRedDot){const b=s.tiebaRedDot,p=node('p'),dot=node('span','',b.redDot?'● ':'○ ');dot.style.color=b.redDot?'#ef6464':'#94a3b8';p.append(node('strong','','贴吧小红点：'),dot,node('span','',b.message+' · 最近检查（香港）'+date(b.checkedAt)+(b.clearedAt?' · 最近清除 '+date(b.clearedAt):'')));box.append(p);}
-   for(const [label,w] of [['贴吧回复',s.tiebaReplies],['贴吧 @',s.tiebaMentions]])if(w){const p=node('p');p.append(node('strong','',label+'：'),node('span','',!s.settings.enabled?'随自主探索关闭':w.lastError?w.lastError+(w.paused?' · 请在贴吧账号页检查登录':''):w.pending?.count?'已收到 '+w.pending.count+' 条 · 唤醒时间（香港）'+date(w.pending.due):'最近检查 '+date(w.lastCheck)));box.append(p);}
-   if(s.tiebaPatrol){const w=s.tiebaPatrol,p=node('p'),status=w.enabled?'开启':!s.settings.tiebaPatrol?'关闭':!s.settings.enabled?'随自主探索关闭':'等待启用聊天与联网';p.append(node('strong','','贴吧巡视：'),node('span','',status+' · '+w.forums.map(f=>f.name+'吧').join('、')+' · 待看 '+w.pending+' 条 · 最近检查（香港）'+date(w.lastCheck)+(w.lastError?' · '+w.lastError:'')));box.append(p);}
-   if(s.tiebaDailyPost){
+   for(const [label,w] of [['贴吧回复',s.tiebaReplies],['贴吧 @',s.tiebaMentions]])if(w){
+    const p=node('p'),status=watchStatus(w.enabled,s.settings.tiebaReplyWatch,s.settings.enabled);
+    const detail=w.lastError?w.lastError+(w.paused?' · 请在贴吧账号页检查登录':''):
+     w.pending?.count?'已收到 '+w.pending.count+' 条 · 唤醒时间（香港）'+date(w.pending.due):'最近检查（香港）'+date(w.lastCheck);
+    p.append(node('strong','',label+'：'),node('span','',status+' · 延迟 '+s.settings.tiebaReplyDelayMinutes+' 分钟'+(w.enabled?' · '+detail:'')));
+    box.append(p);
+   }
+   if(s.tiebaPatrol){
+    const w=s.tiebaPatrol,p=node('p'),status=watchStatus(w.enabled,s.settings.tiebaPatrol,s.settings.enabled);
+    const detail=' · 待看 '+w.pending+' 条 · 最近检查（香港）'+date(w.lastCheck)+(w.lastError?' · '+w.lastError:'');
+    const summary=status+' · '+w.forums.map(f=>f.name+'吧').join('、')+' · 每 '+s.settings.tiebaPatrolIntervalMinutes+' 分钟';
+    p.append(node('strong','','贴吧巡视：'),node('span','',summary+(w.enabled?detail:'')));
+    box.append(p);
+   }
+   if(!s.settings.allowTiebaPosts){
+    const p=node('p');
+    p.append(node('strong','','贴吧发帖：'),node('span','','维护中 · 自主探索只读'));
+    box.append(p);
+   }else if(s.tiebaDailyPost){
     const h=s.tiebaDailyPost,p=node('p'),toggle=node('button','post-hint-toggle',h.attemptedToday?'标记未发':'标记已发');
     toggle.type='button';toggle.disabled=postHintSaving;toggle.title='切换今天的发帖提醒状态';
     toggle.onclick=async()=>{if(postHintSaving)return;postHintSaving=true;toggle.disabled=true;let saved=false;try{await api('exploration/daily-post',{attemptedToday:!h.attemptedToday});saved=true;}catch(e){fail(e);}finally{postHintSaving=false;toggle.disabled=false;if(saved)await refresh(false);const current=box.querySelector('.post-hint-toggle');if(current)current.disabled=false;}};

@@ -34,9 +34,15 @@ import { Affect } from './affect.js';
 import { ExternalPeople } from './memory/external-people.js';
 import {CorpusExtractWorker} from './memory/corpus-extract.js';
 import {CuriositySummaryWorker} from './memory/curiosity-summary.js';
+import {createVisionInspector,runCodexVision} from './image/codex-vision.js';
+import {AppServerQuotaReader,CodexQuotaMonitor} from './codex/quota.js';
+import {codeOf} from './types.js';
 
 import {liveModelConfig} from './provider/connections.js';
 import {OpenCodeCatalog} from './provider/opencode.js';
+import {WindowsWorkspaceClient} from './windows-workspace/client.js';
+import {BilibiliVideoService} from './bilibili/video-service.js';
+import {BilibiliVideoStore} from './bilibili/video-store.js';
 
 export function createApp(root:string,mock:boolean,override:Partial<Config>={},demo=false){
   prepare(root);loadSecrets(root);
@@ -45,9 +51,19 @@ export function createApp(root:string,mock:boolean,override:Partial<Config>={},d
   let config=validateConfig({...base,...qqBase,...JSON.parse(store.getMeta('settings')??'{}'),...override});
   if(process.env.FISH_CODEX_IMAGE_ONLY==='1')config.codex=false;
   if(mock)config={...config,groups:config.groups.length?config.groups:['demo-group'],admins:config.admins.length?config.admins:['demo-admin']};
-  const cfg=()=>{const saved=readQQSettings(root),{enabled,...options}=saved,shared=JSON.parse(store.getMeta('settings')??'{}');return liveModelConfig(validateConfig({...config,...options,...Object.fromEntries(['search','dailyCny','groupDailyCny','groupChatSearch','curiosityPublicSearch','curiosityAutoSummary'].filter(k=>shared[k]!==undefined).map(k=>[k,shared[k]])),enabled:config.enabled&&enabled!==false,codex:process.env.FISH_CODEX_IMAGE_ONLY==='1'?false:config.codex}),store);};
+  const cfg=()=>{const saved=readQQSettings(root),{enabled,...options}=saved,shared=JSON.parse(store.getMeta('settings')??'{}');return liveModelConfig(validateConfig({...config,...options,...Object.fromEntries(['search','dailyCny','groupDailyCny','groupChatSearch','curiosityPublicSearch','curiosityAutoSummary','visionMode'].filter(k=>shared[k]!==undefined).map(k=>[k,shared[k]])),enabled:config.enabled&&enabled!==false,codex:process.env.FISH_CODEX_IMAGE_ONLY==='1'?false:config.codex}),store);};
   const ledger=new Ledger(store,cfg);
-  const provider=mock?new MockModel():new RoutedChatModel(root,cfg,ledger,new OpenCodeCatalog(root,mock));
+  const visionClient=new QQImageClient(root),visionQuota=new CodexQuotaMonitor(store,mock,new AppServerQuotaReader(root));
+  const vision=createVisionInspector(root,store,async(images,context)=>{
+    if(!cfg().enabled||!conversationAllowed(cfg(),context.conversation))throw new FishError('QQ_BROKER_TARGET_DENIED');
+    try{return await visionClient.inspectVision(context.conversation,context.user,images,context.hint,context.signal);}
+    catch(error){
+      context.signal?.throwIfAborted();
+      if(!['QQ_IMAGE_BROKER_UNAVAILABLE','QQ_IMAGE_BROKER_FAILED'].includes(codeOf(error))||!fs.existsSync(safePath(root,'runtime/codex-home/auth.json')))throw error;
+      return runCodexVision(root,store,images,{cfg:cfg(),signal:context.signal,hint:context.hint,mock,quota:visionQuota});
+    }
+  });
+  const provider=mock?new MockModel():new RoutedChatModel(root,cfg,ledger,new OpenCodeCatalog(root,mock),fetch,vision);
   const credential=()=>{const config=cfg();return providerCredential(root,config.provider,config.keySlot);};
   const model=new BudgetedModel(provider,ledger,cfg);
   const tasks=new Tasks(root,store,ledger,cfg,mock?new MockTaskRunner():new AppServerRunner(root));
@@ -69,11 +85,18 @@ export function createApp(root:string,mock:boolean,override:Partial<Config>={},d
   const affect=new Affect(store);
   const externalPeople=new ExternalPeople(root,mock||demo);
   const explorationState=new ExplorationState(store,()=>({...cfg(),enabled:cfg().enabled&&readQQSettings(root).enabled!==false}));
+  const windowsSocket=process.env.FISH_WINDOWS_WORKSPACE_SOCKET;
+  const windowsWorkspace=!mock&&!demo&&windowsSocket?{
+    client:new WindowsWorkspaceClient(windowsSocket),owner:()=>explorationState.settings().owner,
+  }:undefined;
+  const bilibiliVideos=windowsWorkspace?new BilibiliVideoService(new BilibiliVideoStore(store),windowsWorkspace.client):undefined;
   bot=new Bot(root,cfg,store,ledger,model,tasks,search,mock?new MockImageProvider():new CodexImageProvider(),transport,
     people,imageClient,qzone,
     media,forwards,receivedAttachments,affect,{memory:externalPeople,owner:()=>explorationState.settings().owner});
+  bot.windowsWorkspace=windowsWorkspace;
+  bot.bilibiliVideos=bilibiliVideos;
   store.db.exec('CREATE TABLE IF NOT EXISTS qq_image_requests(conversation TEXT,message_id TEXT,state TEXT,image_id TEXT,error TEXT,PRIMARY KEY(conversation,message_id))');
-  const exploration=new ExplorationWorker(explorationState,model,{root,cfg,ledger,search,transport,tasks,media:media??new QQMedia(root,store),library:new QQImageLibrary(root,store),images:imageClient,people,qzone,forwards,externalPeople,
+  const exploration=new ExplorationWorker(explorationState,model,{root,cfg,ledger,search,transport,tasks,media:media??new QQMedia(root,store),library:new QQImageLibrary(root,store),images:imageClient,people,qzone,forwards,externalPeople,windowsWorkspace,bilibiliVideos,
     ...(transport instanceof OneBotTransport?{publisher:async()=>new QzonePublisher(transport as OneBotTransport,(await transport.identity()).userId)}:{})},Date.now,affect);
   const activityChains=transport instanceof OneBotTransport?new ActivityChains(root,store,model,(owner,followUp)=>{
     try{return fs.readFileSync(safePath(root,'config/development-owner'),'utf8').trim()===owner&&
@@ -93,7 +116,7 @@ export function createApp(root:string,mock:boolean,override:Partial<Config>={},d
   function set(key:string,value:unknown):void{
     if(key==='codex'&&value===true&&process.env.FISH_CODEX_IMAGE_ONLY==='1')throw new FishError('CODEX_IMAGE_ONLY');
     // Permission lists and resource boundaries are deployment config only.
-    if(!['enabled','autonomous','autoReply','search','codex','images','dailyCny','groupDailyCny','maxOutputTokens','probability','activity','cooldownMs','dailyInterjections','maxChars','quietHours'].includes(key))throw new FishError('SETTING_NOT_MUTABLE');
+    if(!['enabled','autonomous','autoReply','search','codex','images','visionMode','dailyCny','groupDailyCny','maxOutputTokens','probability','activity','cooldownMs','dailyInterjections','maxChars','quietHours'].includes(key))throw new FishError('SETTING_NOT_MUTABLE');
     config=validateConfig({...config,[key]:value});
     const saved=JSON.parse(store.getMeta('settings')??'{}');saved[key]=value;store.setMeta('settings',JSON.stringify(saved));
     if((key==='enabled'||key==='codex')&&value===false)void tasks.stop();

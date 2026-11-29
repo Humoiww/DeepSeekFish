@@ -7,7 +7,7 @@ import https from 'node:https';
 import {runInNewContext} from 'node:vm';
 import {browsePage,postPublic,type PublicPoster} from '../src/search/public-web.js';
 import {tiebaPage,tiebaTarget} from '../src/search/tieba.js';
-import {publishInput,publishInputFeedback,publishSectionFeedback,postingRequest,tiebaTools} from '../src/tieba/posting.js';
+import {publicationDraftFingerprint,publishInput,publishInputFeedback,publishSectionFeedback,postingRequest,tiebaTools} from '../src/tieba/posting.js';
 import {OUTBOUND_VOICE_HINT} from '../src/character.js';
 import {assertVoiceHint} from './helpers.js';
 import {TiebaBrowser,preSubmitStalled} from '../src/capture/tieba-browser.js';
@@ -139,6 +139,31 @@ test('Tieba jump domains route supported paths through the free public API inste
   assert.equal(calls,1);assert.equal(page.status,'content');assert.match(page.text,/真实正文/);
  }
  assert.equal(tiebaTarget(new URL('https://jump2.bdimg.com.evil.example/p/12345')),undefined);
+});
+
+test('publish_tieba asks for the target and its topic before the body',()=>{
+ const schema=tiebaTools.find(tool=>tool.function.name==='publish_tieba')!.function.parameters;
+ assert.deepEqual(Object.keys(schema.properties as object),['action','forumId','target','replyScope','targetTopic','title','sectionId','content','imageIds']);
+ assert.deepEqual(schema.required,['action','forumId','targetTopic','content']);
+});
+
+test('targetTopic is validated locally and leaves the publication draft unchanged',()=>{
+ const reply={action:'reply',forumId:'7',target:'https://tieba.baidu.com/p/12345',content:'只回复这帖。'};
+ const thread={action:'thread',forumId:'7',title:'正式标题',content:'新帖正文。'};
+ assert.deepEqual(publishInput(reply),{action:'reply',forumId:'7',threadId:'12345',page:1,content:'只回复这帖。'});
+ assert.deepEqual(publishInput(thread),thread);
+ for(const raw of [reply,thread]){
+  for(const targetTopic of ['目标帖标题','鱼'.repeat(120)]){
+   const anchored={...raw,targetTopic};
+   assert.deepEqual(publishInput(anchored),publishInput(raw));
+   assert.equal(publicationDraftFingerprint(anchored),publicationDraftFingerprint(raw));
+  }
+  for(const targetTopic of ['', '  ', '鱼'.repeat(121), '话题\0尾部', 123]){
+   const invalid={...raw,targetTopic};
+   assert.throws(()=>publishInput(invalid),{code:'TIEBA_PUBLISH_INPUT_INVALID',field:'targetTopic'});
+   assert.equal(publishInputFeedback(invalid)?.issue.field,'targetTopic');
+  }
+ }
 });
 
 test('replies distinguish a new floor, an exact floor and an exact child comment',()=>{

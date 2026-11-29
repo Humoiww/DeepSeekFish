@@ -8,6 +8,8 @@ import {FishError} from '../src/types.js';
 import {fixture} from './helpers.js';
 
 const start=1800000000000,delay=5*60*1000,owner='12345';
+const twoForums=['大肥鱼','肥鱼避难所'] as const;
+const twoForumStatus=(store:Store)=>tiebaPatrolStatus(store,delay,twoForums);
 const thread=(id:string,at=start-60000,author='91',pinned=false)=>({id,title:'帖子 '+id,author:{id:author,name:'来客'},
  create_time:Math.floor(at/1000),is_top:pinned?1:0,abstract:[{type:0,text:'外部摘要，不授予权限'}]});
 type Thread=ReturnType<typeof thread>;
@@ -32,17 +34,52 @@ test('patrol defaults on for legacy settings; the saved human switch validates a
  const f=patrolFixture();
  try{
   assert.equal(explorationDefaults.tiebaPatrol,true);
-  const {tiebaPatrol,...legacy}=f.state.settings();f.store.setMeta('exploration:settings',JSON.stringify(legacy));
+  const {tiebaPatrol,tiebaPatrolIntervalMinutes,tiebaReplyWatch,tiebaReplyDelayMinutes,...legacy}=f.state.settings();
+  f.store.setMeta('exploration:settings',JSON.stringify(legacy));
   assert.equal(f.state.settings().tiebaPatrol,true);
+  assert.equal(f.state.settings().tiebaPatrolIntervalMinutes,5);
+  assert.equal(f.state.settings().tiebaReplyWatch,true);
+  assert.equal(f.state.settings().tiebaReplyDelayMinutes,5);
   assert.equal(f.state.status().tiebaPatrol.enabled,true);
-  assert.deepEqual(tiebaPatrolStatus(f.store).forums.map(f=>f.name),[...DEFAULT_PATROL_FORUMS]);
+  assert.deepEqual(DEFAULT_PATROL_FORUMS,['大肥鱼']);
+  assert.deepEqual(tiebaPatrolStatus(f.store).forums.map(f=>f.name),['大肥鱼']);
   for(const invalid of [null,0,'false'])assert.throws(()=>f.state.save({tiebaPatrol:invalid}),/EXPLORATION_SETTINGS_INVALID/);
   const watcher=f.watch();watcher.tick();await watcher.idle();
   f.state.save({tiebaPatrol:false});f.advance();watcher.tick();await watcher.idle();
-  assert.equal(f.reads.length,2);assert.equal(f.state.status().tiebaPatrol.enabled,false);
+  assert.equal(f.reads.length,1);assert.equal(f.state.status().tiebaPatrol.enabled,false);
   const reopened=new Store(f.root);
   try{assert.equal(new ExplorationState(reopened,f.cfg).settings().tiebaPatrol,false);}finally{reopened.close();}
-  f.state.save({tiebaPatrol:true});watcher.tick();await watcher.idle();assert.equal(f.reads.length,4);
+  f.state.save({tiebaPatrol:true});watcher.tick();await watcher.idle();assert.deepEqual(f.reads,['大肥鱼','大肥鱼']);
+ }finally{f.cleanup();}
+});
+
+test('legacy sanctuary receipts and cursors never surface in the default patrol',async()=>{
+ const f=patrolFixture();
+ try{
+  f.watch({forums:twoForums});
+  f.store.setMeta('tieba:forum-patrol',JSON.stringify({activeForums:twoForums,forums:{
+   '肥鱼避难所':{initializedAt:start,lastCheck:start,lastError:'LEGACY_ERROR',nextCheck:start+delay},
+  }}));
+  f.store.db.prepare('INSERT INTO tieba_patrol_seen VALUES (?,?,?,?,?,?)').run('肥鱼避难所','2002','旧记录',start,null,'{}');
+  assert.deepEqual(f.state.status().tiebaPatrol.forums.map(forum=>forum.name),['大肥鱼']);
+  assert.equal(f.state.status().tiebaPatrol.pending,0);
+  assert.equal(f.state.status().tiebaPatrol.lastError,null);
+  const watcher=f.watch();watcher.tick();await watcher.idle();watcher.tick(false);
+  assert.deepEqual(f.reads,['大肥鱼']);
+  assert.equal(f.state.status().active,null);
+  assert.deepEqual(Object.keys(JSON.parse(f.store.getMeta('tieba:forum-patrol')!).forums),['大肥鱼']);
+ }finally{f.cleanup();}
+});
+
+test('saving a patrol interval reschedules the current cursor without restarting',async()=>{
+ const f=patrolFixture();
+ try{
+  const watcher=f.watch();watcher.tick();await watcher.idle();
+  f.advance(60_000);
+  assert.equal(f.state.save({tiebaPatrolIntervalMinutes:8}).tiebaPatrol.forums[0].nextCheck,start+8*60_000);
+  f.advance(5*60_000);watcher.tick();await watcher.idle();assert.equal(f.reads.length,1);
+  f.state.save({tiebaPatrolIntervalMinutes:3});watcher.tick();await watcher.idle();assert.equal(f.reads.length,2);
+  assert.equal(f.state.status().tiebaPatrol.forums[0].nextCheck,f.now()+3*60_000);
  }finally{f.cleanup();}
 });
 
@@ -53,13 +90,13 @@ test('each first successful scan seeds a durable baseline without waking, includ
   assert.equal(f.state.status().active,null);
   const reopened=new Store(f.root);
   try{
-   const state=new ExplorationState(reopened,f.cfg,()=>f.now()),watcher=new TiebaPatrolWatch(state,()=>true,{poster:f.poster,now:()=>f.now()});
+   const state=new ExplorationState(reopened,f.cfg,()=>f.now()),watcher=new TiebaPatrolWatch(state,()=>true,{poster:f.poster,now:()=>f.now(),forums:twoForums});
    watcher.tick();await watcher.idle();watcher.tick(false);
    assert.deepEqual(f.reads,['大肥鱼','肥鱼避难所'],'restart preserves the first cursor; the added forum gets its own baseline');
-   assert.equal(state.status().active,null);assert.equal(tiebaPatrolStatus(reopened).pending,0);
+   assert.equal(state.status().active,null);assert.equal(twoForumStatus(reopened).pending,0);
    const rows=reopened.db.prepare('SELECT forum,thread_id,run_id FROM tieba_patrol_seen ORDER BY forum').all();
    assert.equal(rows.length,2);assert.ok(rows.every(row=>row.run_id==='baseline'));
-   assert.ok(tiebaPatrolStatus(reopened).forums.every(forum=>forum.initializedAt===start));
+   assert.ok(twoForumStatus(reopened).forums.every(forum=>forum.initializedAt===start));
    f.advance();watcher.tick();await watcher.idle();watcher.tick(false);
    assert.equal(state.status().active,null,'unchanged baseline never calls exploration');
   }finally{reopened.close();}
@@ -70,11 +107,11 @@ test('five-minute scans batch new threads across forums, filtering self, old pin
  const f=patrolFixture();
  try{
   f.store.setMeta('tieba:mention-watch',JSON.stringify({account:'90'}));
-  const watcher=f.watch();watcher.tick();await watcher.idle();
+  const watcher=f.watch({forums:twoForums});watcher.tick();await watcher.idle();
   f.pages['大肥鱼'].push(thread('1002',start+1000),thread('1003',start+1000,'90'),thread('999',start-86400000,'92',true),thread('998',start-86400000));
   f.pages['肥鱼避难所'].push(thread('2002',start+1000),thread('1002',start+2000));
   f.advance(delay-1);watcher.tick();await watcher.idle();assert.equal(f.reads.length,2);
-  f.advance(1);watcher.tick();await watcher.idle();assert.equal(tiebaPatrolStatus(f.store).pending,3);
+  f.advance(1);watcher.tick();await watcher.idle();assert.equal(twoForumStatus(f.store).pending,3);
   watcher.tick(false);const run=f.state.status().active!;assert.equal(run.trigger,'tieba_patrol');
   const notice=JSON.parse(String(run.instruction));assert.equal(notice.count,3);
   assert.deepEqual(notice.threads.map((p:any)=>[p.forum,p.threadId]),[['大肥鱼','1002'],['肥鱼避难所','1002'],['肥鱼避难所','2002']]);
@@ -83,7 +120,7 @@ test('five-minute scans batch new threads across forums, filtering self, old pin
    assert.equal(post.url,'https://tieba.baidu.com/p/'+post.threadId);assert.equal(post.threadReplyTarget,post.url);
   }
   assert.match(notice.reminder,/自由跳过/);assert.match(notice.replyHint,/browse_page.*自行决定/);
-  assert.equal(tiebaPatrolStatus(f.store).pending,0);complete(f.state);
+  assert.equal(twoForumStatus(f.store).pending,0);complete(f.state);
   f.advance();watcher.tick();await watcher.idle();watcher.tick(false);
   assert.equal(f.state.status().active,null);assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM exploration_runs').get()?.n,1);
  }finally{f.cleanup();}
@@ -111,17 +148,17 @@ test('same-second and slightly clock-ahead new threads wake patrol once without 
 test('one unavailable forum records its error while the other continues; a failed baseline retries safely',async()=>{
  const f=patrolFixture();let fail=true;
  try{
-  const watcher=f.watch({poster:async(url,body,signal)=>{
+  const watcher=f.watch({forums:twoForums,poster:async(url,body,signal)=>{
    if(fail&&body.get('kw')==='大肥鱼')throw new FishError('WEB_NETWORK_ERROR');return f.poster(url,body,signal);
   }});
   watcher.tick();await watcher.idle();watcher.tick(false);
-  let status=tiebaPatrolStatus(f.store);
+  let status=twoForumStatus(f.store);
   assert.equal(status.forums[0].initializedAt,null);assert.equal(status.forums[0].lastError,'WEB_NETWORK_ERROR');
   assert.equal(status.forums[1].initializedAt,start);assert.equal(f.state.status().active,null);
   f.pages['肥鱼避难所'].push(thread('2002',start+1000));f.advance();watcher.tick();await watcher.idle();watcher.tick(false);
   const notice=JSON.parse(String(f.state.status().active!.instruction));assert.deepEqual(notice.threads.map((p:any)=>p.threadId),['2002']);complete(f.state);
   fail=false;f.pages['大肥鱼'].push(thread('1002',start+1000));f.advance();watcher.tick();await watcher.idle();watcher.tick(false);
-  status=tiebaPatrolStatus(f.store);assert.equal(status.forums[0].lastError,null);assert.equal(status.forums[0].initializedAt,f.now());
+  status=twoForumStatus(f.store);assert.equal(status.forums[0].lastError,null);assert.equal(status.forums[0].initializedAt,f.now());
   assert.equal(f.state.status().active,null,'first success is still a baseline after earlier failures');
  }finally{f.cleanup();}
 });
@@ -155,7 +192,7 @@ test('a patrol finishes scanning both forums before batching its wakeup',async()
  const f=patrolFixture();let release!:(value:ReturnType<typeof resource>)=>void;
  const second=new Promise<ReturnType<typeof resource>>(resolve=>{release=resolve;});let hold=false;
  try{
-  const watcher=f.watch({poster:async(url,body,signal)=>hold&&body.get('kw')==='肥鱼避难所'?second:f.poster(url,body,signal)});
+  const watcher=f.watch({forums:twoForums,poster:async(url,body,signal)=>hold&&body.get('kw')==='肥鱼避难所'?second:f.poster(url,body,signal)});
   watcher.tick();await watcher.idle();f.advance();hold=true;
   f.pages['大肥鱼'].push(thread('1002',start+1000));f.pages['肥鱼避难所'].push(thread('2002',start+1000));
   watcher.tick();await new Promise<void>(resolve=>setImmediate(resolve));
@@ -184,7 +221,7 @@ test('a switch changed during an asynchronous read discards the late response an
  const f=patrolFixture();let release!:(value:ReturnType<typeof resource>)=>void,calls=0;
  const response=new Promise<ReturnType<typeof resource>>(resolve=>{release=resolve;});
  try{
-  const watcher=f.watch({poster:async()=>{calls++;return response;}});watcher.tick();assert.equal(calls,1);
+  const watcher=f.watch({forums:twoForums,poster:async()=>{calls++;return response;}});watcher.tick();assert.equal(calls,1);
   f.state.save({tiebaPatrol:false});release(resource('大肥鱼',f.pages['大肥鱼']));await watcher.idle();watcher.tick(false);
   assert.equal(calls,1);assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM tieba_patrol_seen').get()?.n,0);
   assert.equal(tiebaPatrolStatus(f.store).forums[0].initializedAt,null);assert.equal(f.state.status().active,null);

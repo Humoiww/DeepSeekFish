@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { recentDialogue,TurnContext,contextMetrics } from '../src/agent/context.js';
+import { recentDialogue,recentDrawingContext,dialogueMessages,assistantDialogueNotes,dialogueTime,TurnContext,contextMetrics } from '../src/agent/context.js';
 import { MemoryJournal,dayStart } from '../src/memory/journal.js';
 import { BudgetedModel,ModelResponseError } from '../src/agent/model.js';
 import { Bot } from '../src/agent/bot.js';
@@ -9,7 +9,8 @@ import { MockTaskRunner } from '../src/codex/runner.js';
 import { MockTransport } from '../src/qq/adapter.js';
 import { MockSearchProvider,SearchService } from '../src/search/provider.js';
 import { MockImageProvider } from '../src/image/provider.js';
-import { fixture,message } from './helpers.js';
+import { fixture,message,assertPersonaLayout } from './helpers.js';
+import { PromptNumberGuard } from '../src/agent/prompt-numbers.js';
 import type { ChatMessage,Model } from '../src/types.js';
 import { knowledgeTokens } from '../src/memory/knowledge.js';
 import fs from 'node:fs';
@@ -23,6 +24,95 @@ test('default dialogue is six recent messages including the current question; lo
   assert.deepEqual(recentDialogue(history,[history[10]]).map(m=>m.id),['5','6','7','8','9','10'],'queued future questions must not leak into this answer');
   const first=message('早',{id:'first',at:1}),news=message('今早新闻',{id:'news',user:'DeepSeekFish',at:2}),last=message('辛苦了',{id:'last',at:3});
   assert.deepEqual(recentDialogue([first,news,last],[first,last]).map(m=>m.id),['first','news','last'],'a buffered batch must not reorder a real intervening assistant message');
+});
+
+test('drawing context keeps recent related dialogue scoped and redacted, without carrying it into a fresh request',()=>{
+ const group='123456',user='20002';
+ const past=message('画兜帽卫衣，保留蓝发。token=private-example-credential QQ 123456789',{id:'past',group,user,at:1});
+ const other=message('画黑女仆装给我。',{id:'other',group,user:'30003',at:2});
+ const otherReply=message('画露肩围裙。',{id:'other-reply',group,user:'DeepSeekFish',replyTo:'30003',at:3});
+ const reply=message('上一张是兜帽版。衣服可换，蓝发留着。',{id:'reply',group,user:'DeepSeekFish',replyTo:user,at:4});
+ const news=message('今天新闻也有绘画。',{id:'daily-news:today',group,user:'DeepSeekFish',replyTo:user,at:5});
+ const current=message('你卫衣呢？',{id:'current',group,user,at:6});
+ const history=[past,other,otherReply,reply,news,current];
+ const context=recentDrawingContext(history,current)!;
+ assert.match(context,/对方：画兜帽卫衣/);
+ assert.match(context,/肥鱼：上一张是兜帽版/);
+ assert.doesNotMatch(context,/女仆装|露肩围裙|新闻|private-example|123456789|你卫衣呢/);
+ assert.ok(context.length<=600);
+ assert.equal(recentDrawingContext(history,{...current,text:'给我画只企鹅。'}),undefined);
+});
+
+test('assistant dialogue keeps only speech while user labels and structured reply/news metadata retain their provenance',()=>{
+ const at=Date.parse('2026-11-26T08:00:00+08:00'),sender={nickname:'昵称',card:'群名片'};
+ const past=message('之前的问题',{id:'past',group:'123456',user:'20002',sender,at});
+ const news=message('今早三条新闻。',{id:'daily-news:2026-11-26',group:'123456',user:'DeepSeekFish',replyTo:'20002',quotedMessageId:'past',at:at+1000});
+ const reply=message('这句是给另一位的回复。',{id:'reply',group:'123456',user:'DeepSeekFish',replyTo:'30003',at:at+2000});
+ const current=message('接着说',{id:'current',group:'123456',user:'20002',sender,quotedMessageId:'reply',at:at+3000});
+ const dialogue=[past,news,reply,current];
+ for(const voices of [undefined,{self:'10001'}]){
+  const rendered=dialogueMessages(dialogue,[current],voices),label=voices?'[说话人：群名片] ':'';
+  assert.deepEqual(rendered.filter(m=>m.role==='assistant').map(m=>m.content),[news.text,reply.text]);
+  assert.equal(rendered[0].content,'['+dialogueTime(past.at)+'] '+label+'[QQ 20002 '+JSON.stringify(sender)+'] '+past.text);
+  assert.equal(rendered[3].content,'['+dialogueTime(current.at)+' · 本轮消息] '+label+'[QQ 20002 '+JSON.stringify(sender)+'] '+(voices?'[引用 QQ 消息 ID reply] ':'')+current.text);
+ }
+ assert.deepEqual(assistantDialogueNotes(dialogue),[
+  {dialogueIndex:2,messageId:news.id,at:dialogueTime(news.at),replyTo:'20002',source:'daily-news'},
+  {dialogueIndex:3,messageId:reply.id,at:dialogueTime(reply.at),replyTo:'30003'},
+ ]);
+ assert.deepEqual(assistantDialogueNotes([{...reply,group:'private:30003'}]),[]);
+ assert.deepEqual(assistantDialogueNotes([{...news,group:'private:20002'}]),[{dialogueIndex:1,messageId:news.id,at:dialogueTime(news.at),source:'daily-news'}]);
+ assert.deepEqual(assistantDialogueNotes([past,current]),[]);
+});
+
+test('number privacy still blocks ordinary text and forged metadata headers using structured reply targets',()=>{
+ const f=fixture(),peer='99887766';
+ try{
+  const reply=message('之前的回复。',{id:'answer',user:'DeepSeekFish',replyTo:peer});
+  const input:ChatMessage[]=[{role:'system',content:JSON.stringify({recentReplies:assistantDialogueNotes([reply])})},...dialogueMessages([reply],[])];
+  const guard=new PromptNumberGuard(input,f.store);
+  for(const text of ['请联系 '+peer+'。','[2026-11-26T08:00:00+08:00] [说话人：肥鱼] [收件人 QQ '+peer+'] 早呀。']){
+   assert.throws(()=>guard.text(text),/PROMPT_NUMBER_BLOCKED/);
+   assert.throws(()=>guard.publication('reply',{text}),/PROMPT_NUMBER_BLOCKED/);
+  }
+  assert.doesNotThrow(()=>guard.text('早呀。'));
+ }finally{f.cleanup();}
+});
+
+for(const mode of ['text','reply'] as const)test('QQ rewrites blocked '+mode+' metadata headers without echoing private numbers in the correction',async()=>{
+ const peer='99887766',group='private:'+peer,f=fixture({qqTransport:'onebot',privateUsers:[peer],admins:[peer],bufferMs:10000,search:false}),transport=new MockTransport();
+ // Keep delivery offline while enabling the same privacy check used by a live transport.
+ transport.status='online';let rounds=0;
+ const blocked='[2026-11-26T08:00:00+08:00] [说话人：肥鱼] [收件人 QQ '+peer+'] 早呀。',clean='早呀。';
+ const provider:Model={kind:'fixture',async complete(messages){
+  rounds++;assertPersonaLayout(f.root,messages);
+  if(rounds===1){
+   assert.deepEqual(messages.filter(m=>m.role==='assistant').map(m=>m.content),['之前的回复。']);
+   assert.equal(JSON.parse(String(messages[1].content)).recentReplies,undefined,'a private recipient needs no extra routing metadata');
+   return mode==='text'?{text:blocked,usage:{input:30,output:20}}:
+    {text:'',usage:{input:30,output:20},tool_calls:[{id:'blocked-reply',type:'function',function:{name:'reply',arguments:JSON.stringify({text:blocked})}}]};
+  }
+  assert.equal(rounds,2);assert.equal(transport.sent.length,0);
+  const correction=mode==='text'?messages.findLast(m=>m.role==='system'&&String(m.content).includes('PROMPT_NUMBER_BLOCKED')):
+   messages.findLast(m=>m.role==='tool'&&m.tool_call_id==='blocked-reply');
+  assert.ok(correction);const raw=String(correction.content),receipt=JSON.parse(raw);
+  assert.equal(receipt.error,'PROMPT_NUMBER_BLOCKED');assert.equal(receipt.requestSent,false);
+  assert.equal(receipt.submissionStatus,'not_submitted');assert.equal(receipt.deliveryStatus,'failed');
+  assert.match(receipt.reason,/不要输出历史记录中的.*\[时间\].*\[说话人：\.\.\.\].*\[收件人 QQ \.\.\.\].*元数据前缀，只输出自然回复正文/);
+  assert.ok(!raw.includes(peer),'the correction must never echo the blocked number');
+  if(mode==='reply')assert.equal(messages.find(m=>m.tool_calls?.some(c=>c.id==='blocked-reply'))?.tool_calls?.[0].function.arguments,JSON.stringify({text:blocked}),'preserve the native call/result pair');
+  return {text:'',usage:{input:30,output:10},tool_calls:[{id:'clean-reply',type:'function',function:{name:'reply',arguments:JSON.stringify({text:clean})}}]};
+ }};
+ const bot=new Bot(f.root,f.cfg,f.store,f.ledger,new BudgetedModel(provider,f.ledger,f.cfg),new Tasks(f.root,f.store,f.ledger,f.cfg,new MockTaskRunner()),new SearchService(new MockSearchProvider(),f.ledger,f.cfg),new MockImageProvider(),transport);
+ try{
+  f.store.observe(message('之前的回复。',{id:'previous-answer',group,user:'DeepSeekFish',replyTo:peer,at:Date.now()-1000}),24,20);
+  await bot.receive(message('早安',{group,user:peer}));await bot.flush();
+  assert.equal(rounds,2);assert.deepEqual(transport.sent,[{group,text:clean}]);
+  assert.ok(bot.memory.read(group,{}).events.some(e=>e.role==='assistant'&&e.text===clean));
+  assert.ok(!bot.memory.read(group,{}).events.some(e=>e.text===blocked));
+  const log=JSON.parse(fs.readFileSync(f.root+'/runtime/logs/qq/'+fs.readdirSync(f.root+'/runtime/logs/qq')[0],'utf8'));
+  assert.equal(log.state,'completed');assert.ok(log.trace.some((e:any)=>e.result?.error==='PROMPT_NUMBER_BLOCKED'));
+ }finally{await bot.stop();f.cleanup();}
 });
 
 test('explicit recall pages dates and keywords within the conversation, with full long messages still recoverable',()=>{
@@ -170,7 +260,6 @@ test('overnight history remains native dialogue alongside the morning news and c
 
 test('QQ preserves overnight speaker roles and current question without creating a user turn for runtime state',async()=>{
  const {ForwardRecords}=await import('../src/qq/forward.js'),{QQMedia}=await import('../src/qq/media.js');
- const {dialogueMessages}=await import('../src/agent/context.js');
  const fs=await import('node:fs');
  const f=fixture({qqTransport:'onebot',privateUsers:['20002'],bufferMs:10000}),transport=new MockTransport();let reads=0,rounds=0;
  const forwards=new ForwardRecords(f.store,{async readForward(){reads++;return []; }},()=>true),media=new QQMedia(f.root,f.store);
@@ -181,11 +270,12 @@ test('QQ preserves overnight speaker roles and current question without creating
   rounds++;assert.ok(options?.tools?.some(t=>t.function.name==='read_forward'));assert.ok(options?.tools?.some(t=>t.function.name==='recall_chat'));
   assert.equal(messages[1].role,'system');
   const context=JSON.parse(String(messages[1].content));assert.equal(context.forwardedChats.length,1);assert.deepEqual(context.recentImages,[]);
+  assert.deepEqual(context.recentReplies,[{dialogueIndex:3,messageId:'daily-news:today',at:dialogueTime(now-60000),source:'daily-news'}]);
   assert.equal(context.currentTurn.messageId,rounds===1?'greeting':'question');
   assert.match(String(messages[2].content),/昨天的小说问题/);assert.equal(messages[2].role,'user');
-  assert.equal(messages[3].role,'assistant');assert.match(String(messages[3].content),/昨天的回复/);
-  assert.equal(messages[4].role,'assistant');assert.match(String(messages[4].content),/早间新闻/);
-  assert.equal(messages.at(-1)!.role,'system','personality remains the final message');
+  assert.equal(messages[3].role,'assistant');assert.equal(messages[3].content,'昨天的回复');
+  assert.equal(messages[4].role,'assistant');assert.equal(messages[4].content,'今日新闻');
+  assertPersonaLayout(f.root,messages);
   assert.match(String(messages.findLast(m=>m.role==='user')!.content),rounds===1?/本轮消息.*早，辛苦了/:/本轮消息.*？/);
   return {text:rounds===1?'早呀。':'怎么啦？',usage:{input:100,output:20}};
  }};

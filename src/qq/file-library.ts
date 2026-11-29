@@ -7,6 +7,8 @@ import {safePath} from '../paths.js';
 import {FishError,type Message} from '../types.js';
 import {MAX_IMAGE_BYTES} from '../image/limits.js';
 import type {QQImageLibrary} from './image-library.js';
+import {ProviderError} from '../diagnostics.js';
+import {imageRefHint,resolveImageRef} from './image-ref.js';
 
 const countdownId='countdown-video';
 const countdownName='countdown-5-4-3-2-1-go.mp4';
@@ -14,7 +16,7 @@ const countdownPath='assets/'+countdownName;
 export const generatedVideoId=/^video-[a-f0-9]{64}$/;
 export const videoDirectory='runtime/data/qq-videos';
 
-export interface CatalogFile {id:string;name:string;bytes:number;kind:'image'|'artifact';relative:string;label:string;source:string}
+export interface CatalogFile {id:string;ref?:string;name:string;bytes:number;kind:'image'|'artifact';relative:string;label:string;source:string}
 export interface FileResolver {resolveFile(message:Message,fileId:string,signal?:AbortSignal):Promise<CatalogFile>}
 export function fileName(name:unknown):string{
  if(typeof name!=='string'||!name.trim()||Buffer.byteLength(name)>240||/[\\/\x00-\x1f\x7f]/.test(name)||name==='.'||name==='..')throw new FishError('QQ_FILE_NAME_INVALID');
@@ -49,7 +51,7 @@ export class QQFileLibrary {
   const files:CatalogFile[]=(this.images?.entries(conversation,user)??[]).map(i=>{
    let name=path.basename(i.path);
    if(i.sourceUrl)try{const candidate=decodeURIComponent(new URL(i.sourceUrl).pathname.split('/').at(-1)??'');fileName(candidate);name=candidate;}catch{}
-   return {id:i.id,name,bytes:fs.statSync(i.path).size,kind:'image',relative:path.relative(this.root,i.path).split(path.sep).join('/'),label:i.label,source:i.source};
+   return {id:i.id,...(i.ref?{ref:i.ref}:{}),name,bytes:fs.statSync(i.path).size,kind:'image',relative:path.relative(this.root,i.path).split(path.sep).join('/'),label:i.label,source:i.source};
   });
   if(this.options.bundledCountdown&&conversation==='private:'+user)try{
    const stat=fs.lstatSync(safePath(this.root,countdownPath),{throwIfNoEntry:false});
@@ -96,7 +98,9 @@ export class QQFileLibrary {
  }
  resolve(conversation:string,user:string,id:unknown):CatalogFile{
   if(typeof id!=='string'||id.length>180)throw new FishError('FILE_NOT_AVAILABLE');
-  const file=this.entries(conversation,user).find(f=>f.id===id);if(!file)throw new FishError('FILE_NOT_AVAILABLE');
+  const entries=this.entries(conversation,user),resolved=resolveImageRef(id,entries.filter(file=>file.kind==='image'));
+  const file=entries.find(f=>f.id===id)??(resolved.ok?resolved.candidate:undefined);
+  if(!file)throw new ProviderError('FILE_NOT_AVAILABLE',{invalidId:id,didYouMean:resolved.ok?[]:resolved.didYouMean,hint:imageRefHint});
   catalogPath(this.root,file);return file;
  }
 }

@@ -11,7 +11,7 @@ type Kind='reply'|'mention';
 type Notice=TiebaReply&Partial<TiebaMention>;
 type PendingNotice={id:string;kind:Kind;payload:string;detected:number};
 const feeds={reply:{key:'tieba:reply-watch',error:'TIEBA_REPLIES_FORMAT_CHANGED'},mention:{key:'tieba:mention-watch',error:'TIEBA_MENTIONS_FORMAT_CHANGED'}} as const;
-const minute=60000,delay=5*minute;
+const minute=60_000;
 /** The pre-check never holds exploration behind the capture worker's long queue. */
 async function boundedRead<T>(read:()=>Promise<T>,signal?:AbortSignal):Promise<T>{
  if(!signal)return read();
@@ -34,8 +34,13 @@ export class TiebaReplyWatch {
   });
  }
  private cursor(kind:Kind):Cursor|undefined{const value=this.state.store.getMeta(feeds[kind].key);return value?JSON.parse(value):undefined;}
+ private allowed(){
+  const settings=this.state.settings();
+  return this.enabled()&&settings.enabled&&settings.tiebaReplyWatch;
+ }
+ private delayMs(){return this.state.settings().tiebaReplyDelayMinutes*minute;}
  tick(allowRead=true){
-  if(!this.enabled()||!this.state.settings().enabled)return;
+  if(!this.allowed())return;
   this.wake();
   if(!allowRead||this.pending)return;
   for(const kind of [this.nextFeed,this.nextFeed==='reply'?'mention':'reply'] as const){
@@ -50,7 +55,7 @@ export class TiebaReplyWatch {
  /** One read-only inbox page, no wakeup or model call. Failures are advisory. */
  async checkNow(){
   try{
-   if(!this.enabled()||this.pending)return;
+   if(!this.allowed()||this.pending)return;
    const now=this.now(),last=this.state.store.getMeta('tieba:reply-badge-check');
    const checked=[this.cursor('reply')?.lastCheck,this.cursor('mention')?.lastCheck,...(last?[Number(last)]:[])];
    if(checked.some(at=>typeof at==='number'&&now-at<minute))return;
@@ -68,12 +73,15 @@ export class TiebaReplyWatch {
   const {key,error}=feeds[kind];
   const owner=this.state.settings().owner;this.state.assertOwner(owner);
   const lease=randomUUID(),acquired=this.state.store.transaction(()=>{
-   const c=this.cursor(kind);if(c&&(c.nextCheck>this.now()||(c.leaseUntil??0)>this.now()))return false;
+   const c=this.cursor(kind);
+   if(!this.allowed()||c&&(c.nextCheck>this.now()||(c.leaseUntil??0)>this.now()))return false;
    this.state.store.setMeta(key,JSON.stringify({...c,nextCheck:this.now()+minute,lease,leaseUntil:this.now()+120000}));return true;
   });if(!acquired)return;
   let cursor=this.cursor(kind)!;
+  const current=()=>this.allowed()&&this.state.settings().owner===owner&&this.cursor(kind)?.lease===lease;
   try{
    const status=await boundedRead(()=>this.client.status(),signal),account=status.identity??status.lastIdentity;
+   if(!current())return;
    if(!account||!status.profileSaved||!(signal?['logged_in']:['logged_in','needs_check','check_failed']).includes(status.state)){
     cursor.lastError=status.lastError?.code??(status.state==='unconfigured'?'TIEBA_NOT_CONFIGURED':'TIEBA_LOGIN_REQUIRED');cursor.pausedAt=this.now();return;
    }
@@ -83,14 +91,14 @@ export class TiebaReplyWatch {
    if(cursor.scanStarted===null)cursor.scanStarted=this.now();
    if(this.cursor(kind)?.lease===lease)this.state.store.setMeta(key,JSON.stringify(cursor));
    const page=await boundedRead(()=>kind==='reply'?this.client.replies(cursor.page):this.client.mentions(cursor.page),signal);
+   if(!current())return;
    if(page.account?.id!==account.id)throw new FishError('TIEBA_ACCOUNT_CHANGED');
    const notices:Notice[]=kind==='reply'?page.replies:page.mentions;
    if(!Array.isArray(notices)||typeof page.hasMore!=='boolean'||page.page!==cursor.page)throw new FishError(error);
-   this.state.store.transaction(()=>{
+   const saved=this.state.store.transaction(()=>{
     // Re-check human configuration after the asynchronous platform read.
-    if(this.state.settings().owner!==owner)return;
-    const existing=this.state.store.db.prepare('SELECT min(due) AS due FROM tieba_reply_events WHERE account=? AND owner=? AND run_id IS NULL').get(account.id,owner) as any;
-    const due=existing?.due??this.now()+delay;
+    if(!current())return false;
+    const detected=this.now(),due=detected+this.delayMs();
     const prior=this.state.store.db.prepare('SELECT kind,payload FROM tieba_reply_events WHERE account=? AND id=? AND owner=? AND run_id IS NULL');
     const save=this.state.store.db.prepare(`INSERT INTO tieba_reply_events(account,id,owner,created,detected,due,run_id,payload,kind) VALUES (?,?,?,?,?,?,NULL,?,?)
      ON CONFLICT DO UPDATE SET payload=excluded.payload,kind=excluded.kind
@@ -103,12 +111,14 @@ export class TiebaReplyWatch {
      const verified=[r,earlier].find(item=>item?.targetStatus==='verified');
      const notice=verified?{...chosen,targetStatus:verified.targetStatus,parentPostId:verified.parentPostId,
       floor:verified.floor,replyTo:verified.replyTo,replyTarget:verified.replyTarget,targetError:undefined}:chosen;
-     save.run(account.id,r.id,owner,r.time,this.now(),due,JSON.stringify(notice),old?.kind==='mention'?'mention':kind);
+     save.run(account.id,r.id,owner,r.time,detected,due,JSON.stringify(notice),old?.kind==='mention'?'mention':kind);
     }
     // Completed receipts are bounded. The persisted scan watermark prevents
     // old inbox entries from becoming new again after receipt pruning.
     this.state.store.db.prepare('DELETE FROM tieba_reply_events WHERE kind=? AND run_id IS NOT NULL AND created<? AND rowid NOT IN (SELECT rowid FROM tieba_reply_events WHERE kind=? ORDER BY detected DESC LIMIT 10000)').run(kind,cursor.since,kind);
+    return true;
    });
+   if(!saved)return;
    const crossed=notices.some(r=>r.time<cursor.since);
    if(page.hasMore&&!crossed){if(cursor.page>=10000)throw new FishError(kind==='reply'?'TIEBA_REPLIES_PAGE_LIMIT':'TIEBA_MENTIONS_PAGE_LIMIT');cursor.page++;cursor.nextCheck=this.now();}
    else{cursor.since=Math.max(cursor.since,cursor.scanStarted-60000);cursor.scanStarted=null;cursor.page=1;}
@@ -131,6 +141,7 @@ export class TiebaReplyWatch {
   const replyAccount=reply?.pausedAt===undefined?reply?.account??'':'',mentionAccount=mention?.pausedAt===undefined?mention?.account??'':'';
   if(!replyAccount&&!mentionAccount)return;
   this.state.store.transaction(()=>{
+   if(!this.allowed()||this.state.settings().owner!==owner)return;
    this.state.recover();
    const rows=(this.state.store.db.prepare(`SELECT id,kind,payload,detected FROM tieba_reply_events WHERE owner=? AND run_id IS NULL AND due<=?
     AND ((kind='reply' AND account=?) OR (kind='mention' AND account=?)) ORDER BY detected,id LIMIT 20`).all(owner,this.now(),replyAccount,mentionAccount) as PendingNotice[])
@@ -152,7 +163,7 @@ export class TiebaReplyWatch {
    const queued=this.state.enqueue(trigger,JSON.stringify(notification));if(queued.reused)return;
    const assign=this.state.store.db.prepare('UPDATE tieba_reply_events SET run_id=? WHERE account=? AND owner=? AND id=? AND run_id IS NULL');
    for(const row of rows)assign.run(queued.run.id,accountId,owner,row.id);
-   this.state.store.audit(mentions.length?'tieba-mention-wake':'tieba-reply-wake','private:'+owner,JSON.stringify({runId:queued.run.id,replies:replies.length,mentions:mentions.length,delayMs:delay}));
+   this.state.store.audit(mentions.length?'tieba-mention-wake':'tieba-reply-wake','private:'+owner,JSON.stringify({runId:queued.run.id,replies:replies.length,mentions:mentions.length,delayMs:this.delayMs()}));
   });
  }
 }

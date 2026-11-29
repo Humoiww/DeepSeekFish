@@ -114,7 +114,7 @@ test('textual tool protocol is repaired through native JSON, kept out of chat/hi
     assert.ok(!required?.includes('remark'));
     if(turns===1){assert.equal(options?.toolChoice,undefined);return {text:'',tool_calls:[call('list_images',{})],usage:{input:100,output:20}};}
     if(turns===2)return {text:leaked,usage:{input:100,output:30},finishReason:'stop'};
-    if(turns===3){assert.equal(options?.toolChoice,'generate_image');assert.equal(options?.final,undefined);return {text:'',tool_calls:[call('generate_image',{...plan})],usage:{input:100,output:60},finishReason:'tool_calls'};}
+    if(turns===3){assert.equal(options?.toolChoice,'generate_image');assert.equal(options?.final,undefined);return {text:'',tool_calls:[call('generate_image',{...plan,referenceIds:[]})],usage:{input:100,output:60},finishReason:'tool_calls'};}
     if(turns===4)return {text:'',tool_calls:[call('send_image',{imageId:catalogId})],usage:{input:100,output:20}};
     return {text:'喏，摸鱼证据又多一张。',usage:{input:100,output:20}};
   }};
@@ -154,7 +154,7 @@ test('every QQ turn has the same tools; the model may draw directly or simply ch
     turns++;assert.equal(options?.toolChoice,undefined);assert.equal(options?.requireTool,true);
     const names=options!.tools!.map(t=>t.function.name);if(!toolNames.length)toolNames=names;else assert.deepEqual(names,toolNames);
     assert.ok(names.includes('generate_image'));assert.ok(names.includes('get_quota'));
-    if(turns===1)return {text:'',tool_calls:[call('generate_image',plan)],usage:{input:100,output:60}};
+    if(turns===1)return {text:'',tool_calls:[call('generate_image',{...plan,referenceIds:[]})],usage:{input:100,output:60}};
     if(turns===2)return {text:'',tool_calls:[call('send_image',{imageId:catalogId})],usage:{input:100,output:20}};
     if(turns===3){assert.equal(replyImage(messages).delivery,'sent');return {text:'',tool_calls:[call('reply',{text:'这个就是我的版本。'})],usage:{input:100,output:20}};}
     return {text:'',tool_calls:[call('reply',{text:'陪你发会儿呆。'})],usage:{input:100,output:20}};
@@ -173,7 +173,7 @@ test('image delivery failure preserves the generated artifact for the model and 
   const provider:Model={kind:'fixture',async complete(messages){
     turns++;
     if(turns===1)return {text:'',tool_calls:[call('list_images',{})],usage:{input:100,output:20}};
-    if(turns===2)return {text:'',tool_calls:[call('generate_image',plan)],usage:{input:100,output:20}};
+    if(turns===2)return {text:'',tool_calls:[call('generate_image',{...plan,referenceIds:[]})],usage:{input:100,output:20}};
     if(turns===3)return {text:'',tool_calls:[call('send_image',{imageId:catalogId})],usage:{input:100,output:20}};
     const result=replyImage(messages);
     assert.equal(result.created,true);assert.equal(result.delivery,'unconfirmed');assert.equal(result.retryScheduled,false);
@@ -229,10 +229,10 @@ test('repeated image calls return confirmed success without generating or sendin
   const client={generate:async()=>{generated++;return preparedImage(f.root);},verifiedImage:()=>f.root+'/runtime/outputs/mock.png'} as unknown as QQImageClient;
   const provider:Model={kind:'fixture',async complete(messages){
     round++;
-    if(round===1)return {text:'',tool_calls:[{...call('generate_image',plan),id:'first'}],usage:{input:100,output:50}};
+    if(round===1)return {text:'',tool_calls:[{...call('generate_image',{...plan,referenceIds:[]}),id:'first'}],usage:{input:100,output:50}};
     if(round===2)return {text:'',tool_calls:[call('send_image',{imageId:catalogId})],usage:{input:100,output:20}};
     const result=JSON.parse(String(latestTool(messages)?.content));assert.equal(result.created,true);assert.equal(result.delivered,true);assert.equal(result.error,undefined);
-    if(round===3)return {text:'',tool_calls:[{...call('generate_image',{...plan,remark:'不要重复发这句'}),id:'retry'}],usage:{input:100,output:50}};
+    if(round===3)return {text:'',tool_calls:[{...call('generate_image',{...plan,referenceIds:[],remark:'不要重复发这句'}),id:'retry'}],usage:{input:100,output:50}};
     assert.equal(result.reused,true);return {text:'',tool_calls:[call('reply',{text:'笑得真欠。'})],usage:{input:100,output:20}};
   }};
   f=setup(provider,undefined,client);await new MockImageProvider().generate('fixture',f.root+'/runtime/outputs');
@@ -272,7 +272,7 @@ test('a premature reply must return to the model to send its new image before fi
  const client={generate:async()=>preparedImage(f.root),verifiedImage:()=>''} as unknown as QQImageClient;
  f=setup({kind:'fixture',async complete(messages){
   round++;
-  if(round===1)return {text:'',tool_calls:[call('generate_image',plan)],usage:{input:100,output:30}};
+  if(round===1)return {text:'',tool_calls:[call('generate_image',{...plan,referenceIds:[]})],usage:{input:100,output:30}};
   if(round===2){assert.equal(f.transport.files.length,0);return {text:'',tool_calls:[{...call('reply',{text:'尚未发出的文字'}),id:'premature'}],usage:{input:100,output:20}};}
   if(round===3){assert.equal(f.transport.sent.length,0);assert.equal(JSON.parse(String(latestTool(messages)?.content)).pendingImage,catalogId);return {text:'',tool_calls:[call('send_image',{imageId:catalogId})],usage:{input:100,output:20}};}
   assert.equal(f.transport.files.length,1);return {text:'',tool_calls:[call('reply',{text:'喏。'})],usage:{input:100,output:20}};

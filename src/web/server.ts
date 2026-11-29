@@ -7,6 +7,7 @@ import { randomBytes,timingSafeEqual } from 'node:crypto';
 import { safePath } from '../paths.js';
 import { FishError,codeOf } from '../types.js';
 import type { WebApp } from './app.js';
+import { bilibiliAccount } from './bilibili.js';
 
 async function body(req:IncomingMessage,limit=32768):Promise<any>{
   const chunks:Buffer[]=[];let length=0;
@@ -44,6 +45,8 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
       // The independently running Tailscale gateway may have an older pathname allowlist.
       // Serve the fixed portrait assets under a read-only path older gateways already forward.
       const webAsset=url.pathname==='/web.js'?url.searchParams.get('asset'):null;
+      assets['/media.js']=['media.js','text/javascript'];
+      assets['/bilibili.js']=['bilibili.js','text/javascript'];
       if(req.method==='GET'&&(url.pathname==='/portrait.webp'||url.pathname==='/portrait-parts.webp'||webAsset==='portrait-parts')){
         const name=url.pathname==='/portrait.webp'?'portrait.webp':'portrait-parts.webp';
         res.setHeader('Content-Type','image/webp');
@@ -73,8 +76,34 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
         bootstrap='';res.end(JSON.stringify({token:app.token}));return;
       }
       if(!equal(req.headers.authorization??'','Bearer '+app.token)){res.statusCode=401;throw new FishError('LOCAL_AUTH_REQUIRED');}
+      if(req.method==='GET'&&url.pathname==='/api/bilibili/qr'){
+        const qr=await bilibiliAccount('qr');
+        if(!Buffer.isBuffer(qr))throw new FishError('BILIBILI_RESPONSE_INVALID');
+        res.setHeader('Content-Type','image/png');
+        res.end(qr);
+        return;
+      }
+      if(req.method==='GET'&&url.pathname==='/api/bilibili/publication-frame'){
+        const requestId=url.searchParams.get('requestId')??'',stage=url.searchParams.get('stage')??'';
+        if(!/^[a-f0-9]{64}$/.test(requestId)||!['before','rules','after','live'].includes(stage))throw new FishError('BILIBILI_REQUEST_INVALID');
+        const frame=await bilibiliAccount('publication-frame',requestId,stage);
+        if(!Buffer.isBuffer(frame))throw new FishError('BILIBILI_RESPONSE_INVALID');
+        res.setHeader('Content-Type','image/jpeg');res.end(frame);return;
+      }
       let value:unknown;
-      if(req.method==='GET'&&url.pathname==='/api/corpus')value=app.corpus(Object.fromEntries(url.searchParams));
+      if(req.method==='GET'&&url.pathname==='/api/media/file'){
+        for(const key of url.searchParams.keys())if(!['kind','id','preview'].includes(key)||url.searchParams.getAll(key).length!==1)throw new FishError('MEDIA_QUERY_INVALID');
+        const preview=url.searchParams.get('preview');if(preview!==null&&!['0','1','false','true'].includes(preview))throw new FishError('MEDIA_QUERY_INVALID');
+        const bytes=app.mediaFile(url.searchParams.get('kind'),url.searchParams.get('id'),preview==='1'||preview==='true');
+        const etag='"'+createHash('sha256').update(bytes).digest('hex')+'"';
+        res.setHeader('Content-Type',imageMime(bytes));res.setHeader('ETag',etag);res.setHeader('Cache-Control','private, no-cache');
+        res.setHeader('Content-Security-Policy',"default-src 'none'; sandbox");res.setHeader('X-Content-Type-Options','nosniff');
+        const tags=req.headers['if-none-match']?.split(',').map(tag=>tag.trim().replace(/^W\//,''));
+        if(tags?.includes(etag)||tags?.includes('*')){res.writeHead(304).end();return;}
+        res.end(bytes);return;
+      }
+      if(req.method==='GET'&&url.pathname==='/api/media')value=await app.mediaList(url.searchParams);
+      else if(req.method==='GET'&&url.pathname==='/api/corpus')value=app.corpus(Object.fromEntries(url.searchParams));
       else if(req.method==='GET'&&url.pathname==='/api/corpus/likes')value=app.corpusLikes(Object.fromEntries(url.searchParams));
       else if(req.method==='POST'&&url.pathname.startsWith('/api/corpus/')){
         const handlers:Record<string,(input:any)=>unknown>={
@@ -83,6 +112,24 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
           '/api/corpus/likes/toggle':app.corpusToggleLike,'/api/corpus/likes/delete':app.corpusDeleteLikes,
         };
         const handler=handlers[url.pathname];if(!handler)throw new FishError('NOT_FOUND');value=await handler(await body(req));
+      }
+      else if(req.method==='GET'&&url.pathname==='/api/bilibili/videos')value=await app.bilibiliVideo.overview(url.searchParams);
+      else if(req.method==='GET'&&url.pathname==='/api/bilibili/video-timeline')value=app.bilibiliVideo.timeline(url.searchParams);
+      else if(req.method==='GET'&&url.pathname==='/api/bilibili/video-settings')value=app.bilibiliVideo.settings();
+      else if(req.method==='POST'&&url.pathname==='/api/bilibili/video-settings')value=app.bilibiliVideo.save(await body(req));
+      else if(req.method==='POST'&&url.pathname==='/api/bilibili/video-follow')value=await app.bilibiliVideo.action('bilibili_follow',await body(req));
+      else if(req.method==='POST'&&url.pathname==='/api/bilibili/video-prepare')value=await app.bilibiliVideo.action('video_prepare',await body(req));
+      else if(req.method==='POST'&&url.pathname==='/api/bilibili/video-job')value=await app.bilibiliVideo.status(await body(req));
+      else if(req.method==='GET'&&url.pathname==='/api/bilibili')value=await bilibiliAccount('status');
+      else if(req.method==='GET'&&url.pathname==='/api/bilibili/publication')value=await bilibiliAccount('publication');
+      else if(req.method==='POST'&&url.pathname==='/api/bilibili/publication-input'){
+        const {requestId,...gesture}=await body(req,1024);
+        if(typeof requestId!=='string'||!/^[a-f0-9]{64}$/.test(requestId))throw new FishError('BILIBILI_REQUEST_INVALID');
+        value=await bilibiliAccount('publication-input',requestId,undefined,gesture);
+      }
+      else if(req.method==='POST'&&['/api/bilibili/start','/api/bilibili/check'].includes(url.pathname)){
+        await body(req);
+        value=await bilibiliAccount(url.pathname==='/api/bilibili/start'?'start':'check');
       }
       else if(req.method==='GET'&&url.pathname==='/api/tieba')value=await tiebaStatus();
       else if(req.method==='GET'&&url.pathname==='/api/tieba/queue'&&url.searchParams.get('publications')==='1')value=await app.tieba.publicationQueue();
@@ -152,7 +199,7 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
         res.setHeader('Content-Disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(name.split('/').at(-1)!));
         res.setHeader('Content-Security-Policy',"default-src 'none'; sandbox");res.end(content);return;
       }else if(req.method==='POST'){
-        const b=await body(req,url.pathname==='/api/persona'?65536:32768);
+        const b=await body(req,url.pathname==='/api/persona'?104*1024:32768);
         if(url.pathname==='/api/tieba/dismiss'){
           if(typeof app.tiebaDismiss!=='function')throw new FishError('TIEBA_ACTION_DENIED');
           value=app.tiebaDismiss(b);

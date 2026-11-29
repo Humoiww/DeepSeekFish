@@ -14,8 +14,8 @@ const developmentNetworkDomains={
 };
 export const disabledFeatures={multi_agent:false,apps:false,hooks:false,image_generation:false,plugins:false,remote_plugin:false,
   computer_use:false,browser_use:false,skill_mcp_dependency_install:false,workspace_dependencies:false,use_legacy_landlock:false};
-export function executionFeatures(imageGeneration=false):Record<string,boolean>{
-  return {...disabledFeatures,image_generation:imageGeneration,image_generation_animation:imageGeneration,...(imageGeneration?{shell_tool:false}: {})};
+export function executionFeatures(imageGeneration=false,vision=false):Record<string,boolean>{
+  return {...disabledFeatures,image_generation:imageGeneration&&!vision,image_generation_animation:imageGeneration&&!vision,...(imageGeneration||vision?{shell_tool:false}: {})};
 }
 export function childEnvironment(root:string):NodeJS.ProcessEnv {
   const env:NodeJS.ProcessEnv={};
@@ -139,13 +139,13 @@ export function linuxSpec(root:string,cwd:string,args:string[],options:{installa
     options.trial?'/opt/deepseekfish-runtime/node':linuxExecutable(installation),...args);
   return {command:binary,args:mounts,cwd,env};
 }
-export function appServerSpec(root:string,cwd:string,platform=process.platform,imageGeneration=false,installation=root,development=false):ProcessSpec {
+export function appServerSpec(root:string,cwd:string,platform=process.platform,imageGeneration=false,installation=root,development=false,vision=false):ProcessSpec {
   cwd=taskDirectory(root,cwd);
   if(!['linux','win32'].includes(platform))throw new FishError('CODEX_PLATFORM_UNSUPPORTED');
-  const args=['app-server','--listen','stdio://','-c','approval_policy="never"',...permissionArgs(cwd,root,platform,installation,development),
-    '-c','cli_auth_credentials_store="file"','-c',`web_search="${codexWebSearchMode(development)}"`,'-c','mcp_servers={}',
-    ...Object.entries(executionFeatures(imageGeneration)).flatMap(([key,value])=>['-c',`features.${key}=${value}`])];
-  if(platform==='linux')return linuxSpec(root,cwd,args,{installation,development});
+  const args=['app-server','--listen','stdio://','-c','approval_policy="never"',...permissionArgs(cwd,root,platform,installation,development&&!vision),
+    '-c','cli_auth_credentials_store="file"','-c',`web_search="${codexWebSearchMode(development&&!vision)}"`,'-c','mcp_servers={}',
+    ...Object.entries(executionFeatures(imageGeneration,vision)).flatMap(([key,value])=>['-c',`features.${key}=${value}`])];
+  if(platform==='linux')return linuxSpec(root,cwd,args,{installation,development:development&&!vision});
   const command=[process.execPath,codexEntry(root),...args,'-c','windows.sandbox="mxc"'];
   const quote=(s:string)=>'"'+s.replace(/(\\*)"/g,'$1$1\\"').replace(/(\\+)$/,'$1$1')+'"';
   return {command:path.join(process.env.SystemRoot??'C:\\Windows','System32/WindowsPowerShell/v1.0/powershell.exe'),

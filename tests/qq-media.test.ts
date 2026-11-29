@@ -17,6 +17,9 @@ import { MockTaskRunner } from '../src/codex/runner.js';
 import { MockTransport } from '../src/qq/adapter.js';
 import { MockSearchProvider,SearchService } from '../src/search/provider.js';
 import { MockImageProvider } from '../src/image/provider.js';
+import { TurnContext } from '../src/agent/context.js';
+import { ExplorationState } from '../src/exploration/state.js';
+import { ExplorationTools } from '../src/exploration/tools.js';
 import type { Model,ToolCall } from '../src/types.js';
 
 async function animation(format:'gif'|'webp'='gif'){
@@ -61,6 +64,56 @@ test('incoming originals are deduplicated, scoped, durable and never retain down
     const unavailable=await media.ingest([message('[图片]',{images:[{url:'https://untrusted.invalid/image',stickerHint:false}]})]);assert.equal(unavailable[0].error,'QQ_MEDIA_URL_DENIED');
   }finally{f.cleanup();}
 });
+test('existing image memory supports partial edits, redacts text, and keeps conversation scope',async()=>{
+  const f=fixture(),media=new QQMedia(f.root,f.store,undefined,http(await animation()));
+  const group='private:20002';
+  try{
+    const [item]=await media.ingest([{...incoming(),at:Date.now()-3*86400000}]);
+    const id=item.id!;
+    assert.ok(id);
+    assert.deepEqual(media.context(group).recentImages,[]);
+    const edited=media.update(group,{id,description:'怪猎水芸画的呆猫 sk-privatefixture',tags:['呆猫','Bearer private_value']});
+    assert.equal(edited.description,'怪猎水芸画的呆猫 [REDACTED]');
+    assert.deepEqual(edited.tags,['呆猫','Bearer [REDACTED]']);
+    assert.equal(edited.meme,false);
+    assert.deepEqual(media.update(group,{id,meme:true}),{...edited,meme:true});
+    assert.deepEqual(media.update(group,{id,tags:[]}),{...edited,meme:true,tags:[]});
+    const final=media.update(group,{id,meme:false});
+    assert.equal(final.meme,false);
+    assert.equal(final.description,edited.description);
+    for(const invalid of [{id},{id,meme:'true'},{id,tags:null},{id,tags:Array(7).fill('tag')},{id,tags:[' '.repeat(5)]},
+      {id,description:''},{id,description:'鱼'.repeat(301)},{id,tags:['鱼'.repeat(31)]},{id,meme:true,conversation:group}]){
+      assert.throws(()=>media.update(group,invalid),/QQ_MEDIA_DESCRIPTION_INVALID/);
+    }
+    assert.throws(()=>media.update('private:30003',{id,meme:true}),/QQ_MEDIA_NOT_AVAILABLE/);
+    assert.throws(()=>media.update(group,{id:'media-'+'0'.repeat(32),meme:true}),/QQ_MEDIA_NOT_AVAILABLE/);
+    assert.deepEqual(media.describe(group,id),final);
+  }finally{f.cleanup();}
+});
+
+test('context counts each tag once per saved meme and bounds the ranked hints to fifteen',()=>{
+  const f=fixture(),media=new QQMedia(f.root,f.store);
+  try{
+    const group='private:20002';
+    assert.deepEqual(media.context(group).memes,{count:0,lookup:'find_memes'});
+    const insert=f.store.db.prepare('INSERT INTO qq_media(id,conversation,meme,tags) VALUES (?,?,?,?)');
+    for(let i=0;i<17;i++){
+      const tags=['标签'+String(i).padStart(2,'0')];
+      if(i===0)tags.push('重复','重复','重复');
+      if(i<2)tags.push('呆猫');
+      if(i<3)tags.push('惊讶');
+      insert.run('m'+i,group,1,JSON.stringify(tags));
+    }
+    insert.run('ordinary',group,0,'["普通图","普通图","普通图"]');
+    insert.run('private','private:30003',1,'["仅其他会话"]');
+    const {memes}=media.context(group);
+    assert.equal(memes.count,17);
+    assert.deepEqual(memes.sampleTags?.slice(0,3),['惊讶','呆猫','标签00']);
+    assert.equal(memes.sampleTags?.length,15);
+    assert.equal(new Set(memes.sampleTags).size,15);
+    assert.ok(!memes.sampleTags?.some(tag=>['普通图','仅其他会话','重复'].includes(tag)));
+  }finally{f.cleanup();}
+});
 test('multiple animations give every received image visible frames within the turn budget',async()=>{
   const f=fixture(),media=new QQMedia(f.root,f.store,undefined,http(await animation()));
   try{
@@ -87,7 +140,22 @@ test('bot sees actual images, classifies memes automatically, and later chooses 
       return {text:'',tool_calls:[call('remember_images',{images:[{id:storedId,description:'黑色逐渐变白的惊讶表情',tags:['惊讶'],meme:true}]})],usage:{input:200,output:70}};
     }
     if(round===2){assert.equal(messages.filter(m=>m.role==='tool').length,1);assert.ok(messages.some(m=>m.tool_calls?.some(c=>c.function.name==='remember_images')));assert.ok(JSON.stringify(messages).includes('黑色逐渐变白'));return {text:'这反应也太真实了。',usage:{input:200,output:20}};}
-    if(round===3){assert.equal(options?.toolChoice,undefined);return {text:'',tool_calls:[call('send_meme',{id:storedId})],usage:{input:100,output:20}};}
+    if(round===3){
+      assert.equal(options?.toolChoice,undefined);
+      assert.ok(options?.tools?.some(tool=>tool.function.name==='update_image_memory'));
+      assert.match(JSON.stringify(messages),/sampleTags.*惊讶/);
+      return {text:'',tool_calls:[call('update_image_memory',{id:storedId,tags:['呆猫']})],usage:{input:100,output:20}};
+    }
+    if(round===4){
+      const updated=JSON.parse(String(messages.findLast(m=>m.role==='tool')?.content));
+      assert.equal(updated.id,storedId);assert.deepEqual(updated.tags,['呆猫']);assert.equal(updated.meme,true);
+      return {text:'',tool_calls:[call('find_memes',{query:'呆猫'})],usage:{input:100,output:20}};
+    }
+    if(round===5){
+      const lookup=JSON.parse(String(messages.findLast(m=>m.role==='tool')?.content));
+      assert.equal(lookup.memes[0].id,storedId);
+      return {text:'',tool_calls:[call('send_meme',{id:storedId})],usage:{input:100,output:20}};
+    }
     return {text:'',usage:{input:100,output:1}};
   }};
   const tasks=new Tasks(f.root,f.store,f.ledger,f.cfg,new MockTaskRunner());
@@ -110,8 +178,102 @@ test('OneBot sends the saved GIF bytes as an image sticker without flattening an
     socket.send(JSON.stringify({echo:r.echo,status:'ok',retcode:0,data}));
   }));
   const transport=new OneBotTransport(f.root,`ws://127.0.0.1:${server.address().port}`,'fixture',f.store,async()=>{},g=>g==='private:20002');
-  try{await transport.inspect();await transport.meme(incoming(),gif);assert.ok(sent);await assert.rejects(transport.meme(incoming('x','private:30003'),gif),/NOT_ALLOWED/);}
+  try{
+    await transport.inspect();
+    assert.deepEqual(await transport.meme(incoming(),gif),{messageId:'5'});
+    assert.ok(sent);
+    await assert.rejects(transport.meme(incoming('x','private:30003'),gif),/NOT_ALLOWED/);
+  }
   finally{transport.stop();for(const client of server.clients)client.terminate();await new Promise<void>(resolve=>server.close(()=>resolve()));f.cleanup();}
+});
+
+test('quoting an outgoing sticker resolves its live image annotations even without a chat archive',async()=>{
+  const f=fixture({qqTransport:'onebot',privateUsers:['20002'],bufferMs:10000});
+  const bytes=await animation(),media=new QQMedia(f.root,f.store,undefined,http(bytes));
+  const group='private:20002',receiptId='87654321',usage={input:100,output:20};
+  const transport=Object.assign(new MockTransport(),{async meme(){return {messageId:receiptId};}});
+  const tasks=new Tasks(f.root,f.store,f.ledger,f.cfg,new MockTaskRunner());
+  const search=new SearchService(new MockSearchProvider(),f.ledger,f.cfg);
+  let round=0,id='';
+  const annotation=()=>({id,description:'图库中的当前版本',tags:['临时标签'],meme:true});
+  const provider:Model={kind:'fixture',async complete(messages){
+    round++;
+    if(round===1)return {text:'',tool_calls:[call('send_meme',{id})],usage};
+    if(round===2){
+      const sent=JSON.parse(String(messages.findLast(m=>m.role==='tool')?.content));
+      assert.equal(sent.qqMessageId,receiptId);
+      return {text:'',usage};
+    }
+    if(round===3){
+      const context=messages.find(m=>m.role==='system'&&typeof m.content==='string'&&m.content.startsWith('{')&&m.content.includes('"quotedMessages"'));
+      assert.deepEqual(JSON.parse(String(context?.content)).quotedMessages,[{
+        messageId:receiptId,speakerLabel:'肥鱼',images:[annotation()],
+      }]);
+      return {text:'',tool_calls:[call('read_qq_quote',{messageId:receiptId})],usage};
+    }
+    const result=JSON.parse(String(messages.findLast(m=>m.role==='tool')?.content));
+    if(round===4){
+      assert.equal(result.status,undefined);
+      assert.equal(result.source,'media_index');
+      assert.equal(result.target.speakerLabel,'肥鱼');
+      assert.deepEqual(result.target.images,[annotation()]);
+      // Lengthy surrounding chat is abridged, while the target keeps its media ID.
+      const context=new TurnContext();
+      const longQuote={...result,before:[{id:'earlier',text:'前文'.repeat(1000)}]};
+      const abridged=JSON.parse(String(context.result('read_qq_quote','quote',longQuote,1).content));
+      assert.equal(abridged.abridged,true);
+      assert.deepEqual(abridged.target.images,[annotation()]);
+      return {text:'',tool_calls:[call('update_image_memory',{
+        id:result.target.images[0].id,description:'怪猎水芸画的呆猫',tags:['怪猎','呆猫'],
+      })],usage};
+    }
+    assert.equal(result.id,id);
+    assert.deepEqual(result.tags,['怪猎','呆猫']);
+    return {text:'更新了。',usage};
+  }};
+  const bot=new Bot(f.root,f.cfg,f.store,f.ledger,new BudgetedModel(provider,f.ledger,f.cfg),tasks,search,new MockImageProvider(),transport,undefined,undefined,undefined,media);
+  try{
+    const [item]=await media.ingest([incoming()]);
+    id=item.id!;
+    media.remember(group,[{id,description:'旧描述',tags:['旧标签'],meme:true}],[id]);
+    await bot.receive(message('发一张你收藏的表情',{group,user:'20002'}));
+    await bot.flush();
+    const archived=bot.memory.quotedMessage(group,receiptId);
+    assert.equal(archived?.actor,'DeepSeekFish');
+    assert.equal(media.byMessage(group,receiptId).sender,'DeepSeekFish');
+    assert.equal(media.byMessage(group,receiptId).images[0]?.id,id);
+    assert.deepEqual(media.byMessage('private:30003',receiptId).images,[]);
+    f.store.db.prepare('DELETE FROM memory_events WHERE event_id=?').run(archived!.id);
+    media.update(group,annotation());
+    await bot.receive(message('这是怪猎水芸画的呆猫，修一下标签。',{group,user:'20002',quotedMessageId:receiptId}));
+    await bot.flush();
+    assert.equal(round,5);
+    assert.equal(media.describe(group,id).description,'怪猎水芸画的呆猫');
+    assert.deepEqual(media.byMessage(group,receiptId).images,[{id,description:'怪猎水芸画的呆猫',tags:['怪猎','呆猫'],meme:true}]);
+  }finally{await bot.stop();f.cleanup();}
+});
+
+test('exploration indexes confirmed sticker messages separately and reuses delivery receipts',async()=>{
+  const group='private:20002',f=fixture({qqTransport:'onebot',privateUsers:['20002']});
+  const media=new QQMedia(f.root,f.store);
+  let sends=0;
+  const transport=Object.assign(new MockTransport(),{async meme(){return {messageId:String(++sends)};}});
+  try{
+    const first=await media.collect(group,'first',await animation(),'惊讶',['感叹']);
+    const second=await media.collect(group,'second',await animation('webp'),'问号',['疑惑']);
+    const state=new ExplorationState(f.store,f.cfg),{run}=state.manual();
+    const tools=new ExplorationTools({root:f.root,state,cfg:f.cfg,ledger:f.ledger,transport,media,
+      library:new QQImageLibrary(f.root,f.store),tasks:new Tasks(f.root,f.store,f.ledger,f.cfg,new MockTaskRunner()),
+      search:new SearchService(new MockSearchProvider(),f.ledger,f.cfg),readRun:()=>({}),
+    },run,new TurnContext(),new AbortController().signal,()=>state.assertOwner(run.owner));
+    const {result}=await tools.execute('send_meme',{ids:[first.id,second.id]},'stickers');
+    assert.deepEqual(result.images.map((image:{qqMessageId:string})=>image.qqMessageId),['1','2']);
+    assert.equal(media.byMessage(group,'1').images[0]?.id,first.id);
+    assert.equal(media.byMessage(group,'2').images[0]?.id,second.id);
+    const reused=await tools.execute('send_meme',{id:first.id},'reused');
+    assert.equal(reused.result.reused,true);
+    assert.equal(sends,2);
+  }finally{f.cleanup();}
 });
 
 test('received media are real GPT references, scoped by conversation and time, with saved memes retained',async()=>{

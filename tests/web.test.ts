@@ -16,6 +16,7 @@ import { MemoryJournal } from '../src/memory/journal.js';
 import {createApp} from '../src/app.js';
 import {DeepSeekBalance,parseDeepSeekBalance} from '../src/web/deepseek-balance.js';
 import {bridgeViewDir,processAgyQuotaRefresh} from '../src/development/bridge-view.js';
+import {CHARACTER_IMAGE_GUIDANCE,DEFAULT_CODEX_VISION_PROMPT} from '../src/character.js';
 
 const reply=(message:any,usage={prompt_tokens:20,completion_tokens:10})=>new Response(JSON.stringify({choices:[{message}],usage}));
 const call=(id:string,name:string,args:unknown)=>({id,type:'function',function:{name,arguments:JSON.stringify(args)}});
@@ -285,6 +286,81 @@ test('HTTP WebUI guards bootstrap replay, token, Origin/Host, downloads and loca
     const newCode=new URLSearchParams(new URL(fresh.launchUrl).hash.slice(1)).get('bootstrap');
     assert.notEqual(newCode,code);assert.equal((await post('bootstrap',{code:newCode})).status,200);
     assert.equal((await fetch(base+'/api/status')).status,401);
+    const getBili=(route:string)=>fetch(base+'/api/bilibili/'+route,{headers});
+    assert.equal((await fetch(base+'/api/bilibili/videos')).status,401);
+    const videos=await (await getBili('videos')).json();
+    assert.deepEqual(videos.videos,[]);
+    assert.equal(videos.windows.workerOnline,false);
+    assert.equal((await getBili('videos?offset=0&offset=1')).status,400);
+    assert.equal((await getBili('video-timeline?bvid=BV1xx411c7mD&page=1')).status,400);
+    assert.equal((await getBili('video-timeline?bvid=INVALID')).status,400);
+    const videoSettings=await (await getBili('video-settings')).json();
+    assert.equal(videoSettings.settings.maxSceneLines,4);
+    assert.equal((await post('bilibili/video-settings',{maxSceneLines:7})).status,200);
+    assert.equal((await (await getBili('video-settings')).json()).settings.maxSceneLines,7);
+    assert.equal((await post('bilibili/video-settings',{visionConcurrency:5})).status,400);
+    assert.equal((await post('bilibili/video-settings',{enabled:false},{origin:'https://evil.example'})).status,403);
+    assert.equal((await post('bilibili/video-job',{jobId:'bad'})).status,400);
+    assert.equal((await post('bilibili/video-follow',{action:'list'},{origin:'https://evil.example'})).status,403);
+    assert.equal((await post('bilibili/video-prepare',{bvid:'BV1xx411c7mD'},{origin:'https://evil.example'})).status,403);
+    const persona=async()=>(await fetch(base+'/api/persona',{headers})).json();
+    const originalPersona=await persona();
+    const exactVision=`请用自然准确的中文逐图描述你看到的画面，帮聊天助手真正看懂这张图。
+每张图请按顺序说清：
+1. 图片类型：先明确判断这是【表情包/梗图】还是【普通图片】（如插画、游戏截图、聊天截图、照片、动漫截帧等）；不要只看发送入口，要按画面本身判断。
+2. 主体与角色/IP：积极辨认动漫、游戏、宝可梦、二次元角色、常见 IP、动物和标志性道具；特征明显就直接说出角色/作品/物品名，有七八分把握可写“疑似/很像 XXX”，尽量给出具体称呼而不是空泛代称。
+3. 画面动作、表情与文字/梗点：完整抄出图中可见文字（含特殊符号、豆腐块乱码 □□□、颜文字等）；如果是表情包或玩梗图，直接点破它表达的情绪、吐槽点或字体故障/谐音等玩梗含义。
+4. 场景与关键细节：简洁补充构图、背景和关键物件；单张静态图直接描述画面即可。若是多帧拼图动图，说明从左到右、从上到下的动作变化。`;
+    assert.equal(DEFAULT_CODEX_VISION_PROMPT,exactVision);
+    assert.equal(originalPersona.codexVisionPrompt,exactVision);
+    assert.equal(originalPersona.codexImageGuidance,CHARACTER_IMAGE_GUIDANCE);
+    assert.deepEqual(originalPersona.codexDefaults,{codexVisionPrompt:exactVision,codexImageGuidance:CHARACTER_IMAGE_GUIDANCE});
+    assert.equal((await post('persona',{...originalPersona,codexVisionPrompt:'测试识图',codexImageGuidance:'测试生图身份'})).status,200);
+    const editedPersona=await persona();
+    assert.equal(editedPersona.codexVisionPrompt,'测试识图');
+    assert.equal(editedPersona.codexImageGuidance,'测试生图身份');
+    const preview=await (await fetch(base+'/api/prompts',{headers})).json();
+    assert.match(preview.codexVision,/^测试识图\n输出严格 JSON：/);
+    assert.match(preview.systems.portrait,/测试生图身份/);
+    const {codexVisionPrompt:_vision,codexImageGuidance:_image,...legacyPersona}=editedPersona;
+    assert.equal((await post('persona',legacyPersona)).status,200);
+    assert.equal((await persona()).codexVisionPrompt,'测试识图');
+    assert.equal((await persona()).codexImageGuidance,'测试生图身份');
+    assert.equal((await post('persona',originalPersona)).status,400);
+    for(const field of ['codexVisionPrompt','codexImageGuidance']){
+      assert.match(await (await post('persona',{...editedPersona,[field]:'鱼'.repeat(4001)})).text(),/PERSONA_INVALID/);
+    }
+    const reset=await post('persona',{...editedPersona,codexVisionPrompt:' ',codexImageGuidance:''});
+    assert.equal(reset.status,200);
+    assert.equal((await persona()).codexVisionPrompt,exactVision);
+    assert.equal((await persona()).codexImageGuidance,CHARACTER_IMAGE_GUIDANCE);
+    const exploration=async()=>await (await fetch(base+'/api/exploration',{headers})).json();
+    const initial=(await exploration()).settings;
+    assert.equal(initial.tiebaPatrol,true);
+    assert.equal(initial.tiebaPatrolIntervalMinutes,5);
+    assert.equal(initial.tiebaReplyWatch,true);
+    assert.equal(initial.tiebaReplyDelayMinutes,5);
+    assert.equal(initial.allowTiebaPosts,true);
+    assert.equal((await post('exploration/settings',{tiebaPatrol:false,tiebaReplyWatch:false,
+      tiebaPatrolIntervalMinutes:1,tiebaReplyDelayMinutes:0,allowTiebaPosts:false})).status,200);
+    const watches=await exploration();
+    assert.equal(watches.settings.tiebaPatrol,false);
+    assert.equal(watches.settings.tiebaReplyWatch,false);
+    assert.equal(watches.settings.tiebaPatrolIntervalMinutes,1);
+    assert.equal(watches.settings.tiebaReplyDelayMinutes,0);
+    assert.equal(watches.settings.allowTiebaPosts,false);
+    assert.deepEqual(watches.tiebaPatrol.forums.map((forum:{name:string})=>forum.name),['大肥鱼']);
+    assert.equal(watches.tiebaReplies.enabled,false);
+    assert.equal(watches.tiebaMentions.enabled,false);
+    for(const input of [{tiebaReplyWatch:'false'},{allowTiebaPosts:'false'},{tiebaPatrolIntervalMinutes:0},{tiebaPatrolIntervalMinutes:5.5},
+      {tiebaPatrolIntervalMinutes:'5'},{tiebaPatrolIntervalMinutes:1441},{tiebaReplyDelayMinutes:-1},
+      {tiebaReplyDelayMinutes:0.5},{tiebaReplyDelayMinutes:null},{tiebaReplyDelayMinutes:1441}]){
+      const invalid=await post('exploration/settings',input);
+      assert.equal(invalid.status,400);
+      assert.match(await invalid.text(),/EXPLORATION_SETTINGS_INVALID/);
+    }
+    assert.deepEqual((await exploration()).settings,watches.settings);
+    assert.equal((await post('exploration/settings',{tiebaPatrolIntervalMinutes:1440,tiebaReplyDelayMinutes:1440})).status,200);
     const quotaDir=path.join(w.f.root,bridgeViewDir);
     fs.mkdirSync(quotaDir,{recursive:true});
     const quota={source:'agy' as const,checkedAt:Date.now(),weekly:{remainingPercent:68},fiveHour:{remainingPercent:66}};

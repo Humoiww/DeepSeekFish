@@ -5,6 +5,50 @@ import { publicUrl } from './provider.js';
 const api='https://api.bilibili.com/x/polymer/web-dynamic/';
 const link=(raw:unknown,base:string)=>{try{const u=new URL(String(raw??''),base);return raw&&publicUrl(u.href)?u.href:null;}catch{return null;}};
 
+export async function bilibiliVideos(raw:string,reader:PublicReader,signal?:AbortSignal){
+  const url=new URL(raw);
+  if(url.hostname!=='www.bilibili.com')return;
+  const home=/^\/(?:[a-z]{2}(?:-[A-Za-z]{2,8})?\/?)?$/.test(url.pathname);
+  const bvid=/^\/video\/(BV[A-Za-z0-9]{10})\/?$/.exec(url.pathname)?.[1];
+  if(!home&&!bvid)return;
+  const sourceUrl=home?'https://api.bilibili.com/x/web-interface/index/top/feed/rcmd':
+    'https://api.bilibili.com/x/web-interface/view?bvid='+bvid;
+  const blocked=(error:string)=>({url:raw,sourceUrl,title:home?'B 站首页推荐视频':'B 站视频 '+bvid,
+    status:'unavailable',fetchedAt:new Date().toISOString(),latestVerified:false,
+    coverage:'none',videos:[],posts:[],nextPage:null,unavailable:[{url:sourceUrl,error}],
+    notice:bvid?`B 站暂时限制直连读取此视频页；可改用 bilibili_discover(mode='video_info', bvid='${bvid}') 查资料，或用 video_prepare(bvid='${bvid}') 备片观看。`:
+      'B 站暂时限制这个公开接口的访问。',text:'',images:[],links:[]});
+  try{
+    const response=await reader(sourceUrl,2097152,signal);
+    const payload=JSON.parse(response.bytes.toString('utf8'));
+    if([-352,-412].includes(payload.code))return blocked('BILIBILI_API_'+payload.code);
+    if(payload.code!==0)return; // The ordinary page reader remains available.
+    const entries=home?payload.data?.item:[payload.data];
+    if(!Array.isArray(entries))return;
+    const seen=new Set<string>();
+    const videos=[];
+    for(const item of entries){
+      if(!item||typeof item.bvid!=='string'||!/^BV[A-Za-z0-9]{10}$/.test(item.bvid)||seen.has(item.bvid))continue;
+      seen.add(item.bvid);
+      videos.push({bvid:item.bvid,title:String(item.title??'').slice(0,220),author:String(item.owner?.name??'').slice(0,120),
+        durationSeconds:Number.isFinite(item.duration)?item.duration:null,uid:item.owner?.mid?String(item.owner.mid):null,cover:link(item.pic,sourceUrl),
+        url:'https://www.bilibili.com/video/'+item.bvid+'/',...(home?{}:{description:String(item.desc??'').slice(0,1500)})});
+      if(videos.length===24)break;
+    }
+    if(!videos.length)return;
+    const title=home?'B 站首页推荐视频':videos[0].title;
+    return {url:raw,sourceUrl,title,status:'content',fetchedAt:new Date().toISOString(),latestVerified:false,
+      coverage:home?'public_video_recommendations':'public_video_metadata',videos,posts:[],nextPage:null,unavailable:[],
+      notice:home?'匿名首页推荐，内容随请求变化。':'仅返回视频公开资料。',
+      text:home?'首页推荐视频见 videos。':videos[0].description??'',
+      images:videos.flatMap(video=>video.cover?[{url:video.cover,kind:'video_cover',label:video.title}]:[]),
+      links:videos.map(video=>({url:video.url,label:video.title}))};
+  }catch(error){
+    if(signal?.aborted)throw error;
+    if(['WEB_HTTP_403','WEB_HTTP_412','WEB_HTTP_429'].includes(codeOf(error)))return blocked(codeOf(error));
+  }
+}
+
 function parsePost(item:any,base:string,position:number,limited=false,depth=0):any{
   // Desktop uses a module array; web uses a module map. Neither avatar nor
   // author decoration belongs to the dynamic's media.

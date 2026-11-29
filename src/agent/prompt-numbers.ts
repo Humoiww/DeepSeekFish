@@ -28,6 +28,7 @@ const publicationFields:Record<string,readonly string[]>={
  apply_tieba_moderator:['declaration'],
  publish_tieba:['title','content'],
  publish_qzone:['text'],
+ nursery_act:['name','owner','species','intro','mood','doing','text','title','riddle','by'],
 };
 
 export function isPromptNumberBlocked(error:unknown){

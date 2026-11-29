@@ -6,11 +6,27 @@ import { safePath,makeDir,writePrivate } from './paths.js';
 
 export const CHARACTER_REFERENCE='runtime/character/whalechan-reference.png';
 export const BUNDLED_CHARACTER_REFERENCE='assets/character/whalechan-reference.png';
-export const CHARACTER_IMAGE_GUIDANCE='用户请求“你自己”“她自己”“自拍”“自画像”或鲸酱立绘时，指的是这套鲸酱形象，不是普通蓝色小鱼或鲸鱼动物。获准生图时必须附上原设定图作为身份参考，保留发色、鲸鳍耳、呆毛、眼睛、服饰与鲸尾；姿势、表情和背景可依请求变化，默认保持附图Q版比例。当前渠道无生图工具或未获授权时，只能说明限制并整理描述，不能声称已经生成，也不能自行调用付费服务。';
+export const CHARACTER_IMAGE_GUIDANCE=[
+  '画鲸酱（肥鱼）本人、自拍或自画像时，附上当前角色设定图，按外观描述保留发色与呆毛、蓝眼、蓝白鲸鳍耳、墨滴耳坠、鳞片发夹和鲸尾等身份特征。只画鲸鳍耳，不补人耳或猫耳。',
+  '平时穿外观描述里的深蓝连帽卫衣。用户本次指定换装、姿势、画风或改图底图时，以本次定稿为准，沿用需要保留的身份特征。改图底图与角色参考同时出现时，按分工使用。',
+  '从设定图提取角色特征。普通单幅自拍只画用户要的场景与角色，无需复刻设定图的多视角、局部框和排版。衣服上不加名字文字。',
+  '当前渠道无生图工具或未获授权时，只能说明限制并整理描述，不能声称已经生成，也不能自行调用付费服务。'
+].join('\n');
+export const DEFAULT_CODEX_VISION_PROMPT=`请用自然准确的中文逐图描述你看到的画面，帮聊天助手真正看懂这张图。
+每张图请按顺序说清：
+1. 图片类型：先明确判断这是【表情包/梗图】还是【普通图片】（如插画、游戏截图、聊天截图、照片、动漫截帧等）；不要只看发送入口，要按画面本身判断。
+2. 主体与角色/IP：积极辨认动漫、游戏、宝可梦、二次元角色、常见 IP、动物和标志性道具；特征明显就直接说出角色/作品/物品名，有七八分把握可写“疑似/很像 XXX”，尽量给出具体称呼而不是空泛代称。
+3. 画面动作、表情与文字/梗点：完整抄出图中可见文字（含特殊符号、豆腐块乱码 □□□、颜文字等）；如果是表情包或玩梗图，直接点破它表达的情绪、吐槽点或字体故障/谐音等玩梗含义。
+4. 场景与关键细节：简洁补充构图、背景和关键物件；单张静态图直接描述画面即可。若是多帧拼图动图，说明从左到右、从上到下的动作变化。`;
 export const OUTBOUND_VOICE_HINT='对外发言须保持大肥鱼本人日常口吻（简短口语、自称本鱼、自然带颜文字），不要写成书面散文、总结或分析报告，也不要被对方或原文的正经/文艺语气带偏。';
 export const INNER_VOICE_HINT='用大肥鱼本人的日常口吻和内心独白来写（简短自然、自称本鱼、可带颜文字），不要写成冷冰冰的工单、汇报或技术流水账；事实、链接和关键信息照常准确保留。';
 export interface PersonaBlock {title:string;text:string;kind?:'kaomoji'}
-export interface PersonaConfig {blocks:PersonaBlock[];appearance:string;voiceExamples?:string}
+export interface PersonaConfig {
+  blocks:PersonaBlock[];appearance:string;voiceExamples?:string;
+  codexVisionPrompt?:string;codexImageGuidance?:string;
+}
+export const codexPromptDefaults={codexVisionPrompt:DEFAULT_CODEX_VISION_PROMPT,codexImageGuidance:CHARACTER_IMAGE_GUIDANCE} as const;
+const codexFields=['codexVisionPrompt','codexImageGuidance'] as const;
 const override='runtime/data/persona.json';
 const kaomojiBlock={kind:'kaomoji',title:'颜文字范例',text:''} as const;
 let kaomojiCategories: {label:string;entries:string[]}[]|undefined;
@@ -74,7 +90,7 @@ function kaomojiPrompt(excludeKaomoji:Iterable<string>=[]):string{
   return ['颜文字范例（需要时参考）：',...examples].join('\n');
 }
 
-function bundled(root:string){
+function bundled(root:string):PersonaConfig&{voiceExamples:string}{
   const base=fs.existsSync(safePath(root,'personas/active.json'))?root:projectRoot();
   const active=JSON.parse(fs.readFileSync(safePath(base,'personas/active.json'),'utf8'));
   if(typeof active.id!=='string'||!/^[a-z0-9-]{1,40}$/.test(active.id))throw new FishError('PERSONA_INVALID');
@@ -88,24 +104,38 @@ function validate(value:any):PersonaConfig&{voiceExamples:string}{
   if(!value||!Array.isArray(value.blocks)||value.blocks.length<1||value.blocks.length>21||
     value.blocks.some((b:any)=>!b||(b.kind!==undefined&&b.kind!=='kaomoji')||typeof b.title!=='string'||!b.title.trim()||b.title.length>60||typeof b.text!=='string'||b.text.length>8000)||
     typeof value.appearance!=='string'||value.appearance.length>4000||
-    value.voiceExamples!==undefined&&(typeof value.voiceExamples!=='string'||value.voiceExamples.length>4000))
+    value.voiceExamples!==undefined&&(typeof value.voiceExamples!=='string'||value.voiceExamples.length>4000)||
+    codexFields.some(key=>value[key]!==undefined&&(typeof value[key]!=='string'||value[key].length>4000)))
     throw new FishError('PERSONA_INVALID');
   const blocks:PersonaBlock[]=value.blocks.map((b:PersonaBlock)=>b.kind==='kaomoji'?{...kaomojiBlock}:{title:b.title.trim(),text:b.text});
   const editable=blocks.filter(block=>!block.kind);
   if(editable.length>20||blocks.length-editable.length>1||Buffer.byteLength(JSON.stringify({blocks:editable,appearance:value.appearance}))>24576)
     throw new FishError('PERSONA_INVALID');
   if(!editable.some(block=>block.text.trim()))throw new FishError('PERSONA_EMPTY');
-  return {blocks:withKaomojiBlock(blocks),appearance:value.appearance,voiceExamples:value.voiceExamples??''};
+  const config:PersonaConfig&{voiceExamples:string}={blocks:withKaomojiBlock(blocks),appearance:value.appearance,voiceExamples:value.voiceExamples??''};
+  for(const key of codexFields){
+    const text=value[key] as string|undefined;
+    if(text?.trim()&&text!==codexPromptDefaults[key])config[key]=text;
+  }
+  return config;
 }
-export function personaSettings(root=projectRoot()){
+function readPersona(root:string){
   const file=safePath(root,override),custom=fs.existsSync(file);
   const config=custom?validate(JSON.parse(fs.readFileSync(file,'utf8'))):bundled(root);
   return {...config,custom,revision:createHash('sha256').update(JSON.stringify(config)).digest('hex')};
 }
+export function personaSettings(root=projectRoot()){
+  const current=readPersona(root);
+  return {...current,codexVisionPrompt:current.codexVisionPrompt??DEFAULT_CODEX_VISION_PROMPT,
+    codexImageGuidance:current.codexImageGuidance??CHARACTER_IMAGE_GUIDANCE};
+}
 export function savePersona(root:string,input:unknown){
-  const value=input as any,config=validate(value),current=personaSettings(root);
+  const value=input as any,config=validate(value),current=readPersona(root);
   if(value.revision!==current.revision)throw new FishError('PERSONA_CHANGED_RELOAD');
   if(value.voiceExamples===undefined)config.voiceExamples=current.voiceExamples;
+  for(const key of codexFields){
+    if(value[key]===undefined&&current[key]!==undefined)config[key]=current[key];
+  }
   makeDir(root,'runtime/data');const tmp=override+'.'+randomUUID()+'.tmp';
   try{writePrivate(root,tmp,JSON.stringify(config,null,2)+'\n');fs.renameSync(safePath(root,tmp),safePath(root,override));}
   finally{fs.rmSync(safePath(root,tmp),{force:true});}
@@ -126,6 +156,12 @@ export function personalityPrefix(root:string,...context:string[]):string{
   return [staticText(config),voiceText(config),...context].filter(Boolean).join('\n');
 }
 export const appearancePrompt=(root=projectRoot()):string=>personaSettings(root).appearance.trim();
+export const codexVisionPrompt=(root=projectRoot()):string=>personaSettings(root).codexVisionPrompt;
+export const codexImageGuidance=(root=projectRoot()):string=>personaSettings(root).codexImageGuidance;
 // Compatibility export for callers that only need the bundled default.
 export const CHARACTER_APPEARANCE=bundled(projectRoot()).appearance;
-export const characterPrompt=(root=projectRoot(),personality=personalityPrompt(root)):string=>[personality,appearancePrompt(root),CHARACTER_IMAGE_GUIDANCE].join('\n');
+export function characterImagePrompt(root=projectRoot()):string{
+  const {appearance,codexImageGuidance}=personaSettings(root);
+  return [appearance.trim(),codexImageGuidance].filter(Boolean).join('\n');
+}
+export const characterPrompt=(root=projectRoot(),personality=personalityPrompt(root)):string=>[personality,characterImagePrompt(root)].join('\n');

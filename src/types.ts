@@ -25,7 +25,7 @@ export type Reason = 'mention' | 'name' | 'auto' | 'interest' | 'opportunity' | 
 export interface Usage { input: number; output: number; cachedInput?:number; uncachedInput?:number }
 export interface ToolCall {id:string;type:'function';function:{name:string;arguments:string}}
 export interface ModelTool {type:'function';function:{name:string;description:string;parameters:Record<string,unknown>}}
-export type ModelRoute={provider:ApiProvider;model:string;fallbackFrom?:ApiProvider};
+export type ModelRoute={provider:ApiProvider;model:string;fallbackFrom?:ApiProvider;visionProvider?:'codex'|'native';visionCached?:boolean;visionFallbackFrom?:'codex'};
 export type ModelReservation={id:string;reservedTokens:number;reservedCny?:number;request?:unknown;route?:ModelRoute};
 export interface CompletionOptions {tools?:ModelTool[];toolChoice?:string;requireTool?:boolean;final?:boolean;maxOutputTokens?:number|null;signal?:AbortSignal;onReservation?:(reservation:ModelReservation)=>void;promptChannel?:import('./prompt-record.js').PromptChannel}
 export interface ModelResult { text: string; usage: Usage; tool_calls?:ToolCall[];finishReason?:string;responseId?:string;billing?:ChargeReceipt;route?:ModelRoute }
@@ -44,7 +44,7 @@ export interface Transport {
   image?(message:Message,original:Buffer):Promise<{messageId?:string}>;
   attachment?(message:Message,original:Buffer,name:string):Promise<{messageId?:string}>;
   imageReceipt?(message:Message,fingerprint:string,since:number):Promise<string|undefined>;
-  meme?(message:Message,original:Buffer):Promise<void>;
+  meme?(message:Message,original:Buffer):Promise<{messageId?:string}|void>;
   stop(): void;
 }
 export class FishError extends Error {

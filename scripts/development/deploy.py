@@ -20,6 +20,11 @@ STATE = DEV / 'runtime'
 ROOTS = ('src', 'assets', 'docs', 'tests', 'third_party', 'prompts', 'personas')
 JOURNAL = STATE / 'switch.json'
 SERVICES = ('deepseekfish-web.service', 'deepseekfish-qq.service')
+OPTIONAL_SERVICES = (
+    ('deepseekfish-tailnet.service', 'deepseekfish-tailnet.socket'),
+    ('deepseekfish-windows-workspace.service', 'deepseekfish-windows-workspace.socket'),
+    ('deepseekfish-capture.service', 'deepseekfish-capture.socket'),
+)
 QQ_PATH = 'deepseekfish-qq.path'
 TICKET = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
@@ -35,9 +40,28 @@ def active(unit):
     return system('is-active', unit, check=False).returncode == 0
 
 
-def pids():
+def enabled(unit):
+    state = system('is-enabled', unit, check=False).stdout.strip()
+    return state in ('enabled', 'enabled-runtime')
+
+
+def release_units():
+    services = list(SERVICES)
+    sockets = []
+    for service, socket in OPTIONAL_SERVICES:
+        if any(system('show', '--property=LoadState', '--value', unit, check=False).stdout.strip() != 'loaded'
+               for unit in (service, socket)):
+            continue
+        # A static service can use its enabled socket as the installation switch.
+        if any(active(unit) or enabled(unit) for unit in (service, socket)):
+            services.append(service)
+            sockets.append(socket)
+    return services, sockets
+
+
+def pids(services):
     return [int(system('show', '--property=MainPID', '--value', unit).stdout.strip() or '0')
-            for unit in SERVICES]
+            for unit in services]
 
 
 def sha(data):
@@ -135,16 +159,19 @@ def authorized(intent):
             job.get('ticket') == intent['ticket'] and job.get('candidate') == intent['candidate'])
 
 
-def healthy(previous=None):
+def healthy(info, previous=None):
+    services = info.get('services', SERVICES)
+    sockets = info.get('sockets', ())
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(45):
         try:
-            current = pids()
-            if not all(current) or (previous is not None and any(a == b for a, b in zip(current, previous))):
+            current = pids(services)
+            if not all(current) or (previous is not None and
+                                    (len(current) != len(previous) or any(a == b for a, b in zip(current, previous)))):
                 time.sleep(1)
                 continue
             with opener.open('http://127.0.0.1:17862/', timeout=3) as response:
-                if response.status == 200 and all(active(s) for s in SERVICES):
+                if response.status == 200 and all(active(unit) for unit in (*services, *sockets)):
                     return current
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
@@ -152,19 +179,21 @@ def healthy(previous=None):
     raise RuntimeError('SERVICE_HEALTH_FAILED')
 
 
-def stop_units(path_was_active):
-    if path_was_active:
-        system('stop', QQ_PATH)
-    system('stop', *SERVICES)
+def stop_units(info):
+    # Stop activation units first so incoming requests can't restart a service mid-switch.
+    activators = (*info.get('sockets', ()), *((QQ_PATH,) if info['qq_path'] else ()))
+    if activators:
+        system('stop', *activators)
+    system('stop', *info.get('services', SERVICES))
 
 
-def start_units(path_was_active, reset_failures=False):
+def start_units(info, reset_failures=False):
+    units = (*info.get('sockets', ()), *info.get('services', SERVICES))
     if reset_failures:
         # The rejected candidate may have exhausted systemd's startup retries.
-        units = (*SERVICES, QQ_PATH) if path_was_active else SERVICES
-        system('reset-failed', *units)
-    system('start', *SERVICES)
-    if path_was_active:
+        system('reset-failed', *units, *((QQ_PATH,) if info['qq_path'] else ()))
+    system('start', *units)
+    if info['qq_path']:
         system('start', QQ_PATH)
 
 
@@ -222,7 +251,7 @@ def recover():
         return
     if info.get('phase') == 'starting' and revision() == info['candidate'] and authorized(info):
         try:
-            current = healthy(info['old_pids'])
+            current = healthy(info, info['old_pids'])
             finish(info, 'switched', revision=info['candidate'], pids=current, restartedAt=int(time.time()*1000))
             return
         except (RuntimeError, OSError, subprocess.SubprocessError):
@@ -232,7 +261,7 @@ def recover():
 
 def rollback(info, reason):
     json_write(JOURNAL, {**info, 'phase':'rolling_back', 'rollback_reason':reason})
-    stop_units(info['qq_path'])
+    stop_units(info)
     backup = Path(info['backup'])
     for change in info['changes']:
         name = change['name']
@@ -240,8 +269,8 @@ def rollback(info, reason):
     actual = revision()
     if actual != info['base']:
         raise RuntimeError('ROLLBACK_REVISION_MISMATCH')
-    start_units(info['qq_path'], reset_failures=True)
-    current = healthy()
+    start_units(info, reset_failures=True)
+    current = healthy(info)
     finish(info, 'rolled_back', reason=reason, revision=actual, pids=current)
 
 
@@ -299,18 +328,20 @@ def apply(request):
         if not authorized(intent):
             finish(intent,'revoked')
             return
-        info = {**intent,'phase':'stopping','backup':str(backup),'old_pids':pids(),'qq_path':active(QQ_PATH)}
+        services, sockets = release_units()
+        info = {**intent,'phase':'stopping','backup':str(backup),'services':services,'sockets':sockets,
+                'old_pids':pids(services),'qq_path':active(QQ_PATH)}
         json_write(JOURNAL,info)
-    except (KeyError,ValueError,TypeError,OSError,sqlite3.Error) as error:
+    except (KeyError,ValueError,TypeError,OSError,sqlite3.Error,subprocess.SubprocessError) as error:
         finish(intent,'failed',reason=type(error).__name__)
         return
     try:
-        stop_units(info['qq_path'])
+        stop_units(info)
         if not authorized(info):
             raise RuntimeError('GRANT_REVOKED')
         if revision() != info['base']:
             # No files have changed, so there is no backup to restore.
-            start_units(info['qq_path'])
+            start_units(info)
             finish(info,'stale')
             return
         for name,replacement in incoming.items():
@@ -319,8 +350,8 @@ def apply(request):
         if revision() != info['candidate']:
             raise RuntimeError('CANDIDATE_REVISION_MISMATCH')
         json_write(JOURNAL,{**info,'phase':'starting'})
-        start_units(info['qq_path'])
-        current = healthy(info['old_pids'])
+        start_units(info)
+        current = healthy(info, info['old_pids'])
         if not authorized(info):
             raise RuntimeError('GRANT_REVOKED')
         finish(info,'switched',revision=info['candidate'],pids=current,restartedAt=int(time.time()*1000))

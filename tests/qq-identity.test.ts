@@ -5,7 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {Store} from '../src/storage/db.js';
 import {normalizeOneBot} from '../src/qq/onebot.js';
 import {MemoryJournal,memoryDay} from '../src/memory/journal.js';
-import {dialogueMessages} from '../src/agent/context.js';
+import {dialogueMessages,assistantDialogueNotes,dialogueTime} from '../src/agent/context.js';
 import {Bot} from '../src/agent/bot.js';
 import {BudgetedModel} from '../src/agent/model.js';
 import {Tasks} from '../src/codex/tasks.js';
@@ -16,7 +16,7 @@ import {MockImageProvider} from '../src/image/provider.js';
 import {knowledgeSnapshot,updateKnowledge} from '../src/memory/knowledge.js';
 import {newsMemory} from '../src/qq/daily-news.js';
 import type {ChatMessage,Model} from '../src/types.js';
-import {fixture,message} from './helpers.js';
+import {fixture,message,assertPersonaLayout} from './helpers.js';
 
 const native=(user=20002,extra:any={})=>({post_type:'message',message_type:'group',self_id:10001,group_id:123456,user_id:user,message_id:1,time:Math.floor(Date.now()/1000),sender:{user_id:user,nickname:'同名',card:'群名片'},message:[{type:'text',data:{text:'你好'}}],...extra});
 test('OneBot retains actual names beside authoritative account IDs, never roles or names from mismatched senders',()=>{
@@ -45,7 +45,8 @@ test('legacy archives migrate without inventing names; per-message identity surv
   const history=s.history('g',20),dialogue=dialogueMessages(history,[events[4]]);
   assert.match(String(dialogue.find(m=>String(m.content).includes('同一个人旧称呼'))?.content),/QQ 20002.*旧名片/);
   assert.match(String(dialogue.find(m=>String(m.content).includes('另一个同名的人'))?.content),/QQ 30003.*旧名片/);
-  assert.match(String(dialogue.at(-1)?.content),/回复 QQ 30003/);
+  assert.deepEqual(dialogue.at(-1),{role:'assistant',content:'回复另一个人'});
+  assert.deepEqual(assistantDialogueNotes(history),[{dialogueIndex:history.length,messageId:'reply',at:dialogueTime(events[4].at),replyTo:'30003'}]);
   s.prune(24,1);assert.equal(s.history('g',20).length,1);
   assert.equal(j.read('g',{messageId:'a'}).events[0].sender?.card,'旧名片');
   assert.equal(j.read('g',{messageId:'b'}).events[0].sender?.card,'新名片');
@@ -64,6 +65,7 @@ test('group turns preserve distinct accounts and reply targets while model-selec
  updateKnowledge(f.root,{version:0,changes:[{action:'add',text:ownerFact}]});
  const recipients:string[]=[],send=transport.send.bind(transport);transport.send=async(m,text)=>{recipients.push(m.user);await send(m,text);};
  const provider:Model={kind:'fixture',async complete(messages,_max,options){
+  assertPersonaLayout(f.root,messages);
   inputs.push(structuredClone(messages));const identity=JSON.parse(String(messages[1].content)).qqIdentity;
   assert.equal(identity.speaker,inputs.length===2?'30003':'20002');
   assert.equal(identity.sender.nickname,'同名');assert.ok(options?.tools?.some(t=>t.function.name==='update_knowledge'));
@@ -80,13 +82,17 @@ test('group turns preserve distinct accounts and reply targets while model-selec
   await bot.receive(m(20002,4,'继续'));await bot.flush();
   assert.deepEqual(recipients,['20002','30003','20002']);assert.equal(inputs.length,3);
   assert.match(String(inputs[1].findLast(m=>m.role==='user')?.content),/QQ 30003.*路人名片.*叫我小林/);
-  assert.ok(inputs[1].some(m=>m.role==='assistant'&&String(m.content).includes('[收件人 QQ 20002]')));
+  assert.deepEqual(inputs[1].filter(m=>m.role==='assistant').map(m=>m.content),['自由回应 1']);
+  assert.deepEqual(JSON.parse(String(inputs[1][1].content)).recentReplies.map((r:any)=>r.replyTo),['20002']);
   assert.match(String(inputs[2][0].content),/QQ 20002.*老大/);assert.match(String(inputs[2][0].content),/QQ 30003.*小林/);
-  assert.ok(inputs[2].some(m=>m.role==='assistant'&&String(m.content).includes('[收件人 QQ 30003]')));
+  assert.deepEqual(inputs[2].filter(m=>m.role==='assistant').map(m=>m.content),['自由回应 1','自由回应 2']);
+  assert.deepEqual(JSON.parse(String(inputs[2][1].content)).recentReplies.map((r:any)=>r.replyTo),['20002','30003']);
+  for(const input of inputs)for(const reply of input.filter(m=>m.role==='assistant'))assert.doesNotMatch(String(reply.content),/\[说话人：肥鱼\]|\[(?:收件人|回复) QQ|^\[20\d{2}-/);
   const replies=bot.memory.read('123456',{}).events.filter(e=>e.role==='assistant');assert.deepEqual(replies.map(e=>e.replyTo),recipients);
   assert.equal(newsMemory(f.store,'20002').peerQQ,'20002');
   assert.equal(knowledgeSnapshot(f.root).lines.length,2);
   const log=fs.readdirSync(f.root+'/runtime/logs/qq').map(p=>JSON.parse(fs.readFileSync(f.root+'/runtime/logs/qq/'+p,'utf8'))).find(r=>r.messageId==='3');
   assert.equal(log.inputContext.context.qqIdentity.speaker,'30003');assert.equal(log.inputContext.context.qqIdentity.sender.card,'路人名片');
+  assert.equal(log.inputContext.context.recentReplies[0].replyTo,'20002');
  }finally{await bot.stop();f.cleanup();}
 });

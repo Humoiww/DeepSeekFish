@@ -2,10 +2,51 @@ import {randomUUID} from 'node:crypto';
 import {diagnosticSafe, ProviderError} from '../diagnostics.js';
 import {codeOf,FishError} from '../types.js';
 import type {Store} from '../storage/db.js';
+import {imageRefSuggestions} from '../qq/image-ref.js';
 
 // Only explicitly public fields cross into a model request. ProviderError can
 // also carry raw response bodies and private diagnostics; never copy it whole.
-const publicFields=['stage','operation','field','requestId','resultId','section','availableSections','entryId','currentVersion','submittedVersion','elapsedMs','limitMs','timeoutMs','nativeImageCompletions','httpStatus','providerCode','providerMessage','httpAttempts','responseReceived','cleanupState','action','reason','retcode','nativeCode','submissionStatus','requestSent','deliveryStatus','postId','protocolIssues'] as const;
+const publicFields=['stage','operation','field','requestId','resultId','section','availableSections','entryId','currentVersion','submittedVersion','elapsedMs','limitMs','timeoutMs','nativeImageCompletions','httpStatus','providerCode','providerMessage','httpAttempts','responseReceived','cleanupState','action','reason','retcode','nativeCode','submissionStatus','requestSent','deliveryStatus','postId','protocolIssues','invalidId','hint','blockedReason'] as const;
+const DEFAULT_ERROR_HINTS: Record<string,string>={
+  DEV_SOURCE_INVALID:'messageNumber 超出本轮可选范围，请对照 developmentMessages 中的 messageNumber 传参。',
+  DEV_BRIEF_REQUIRED:'请填写 brief，用简明文字说明要转交 Neon小猫 的具体需求或问题。',
+  NURSERY_ARGS_INVALID:'托儿所工具参数不符合该 action 的字段要求，请核对必填项、允许字段和取值范围。',
+  CURIOSITY_VERSION_CHANGED:'该好奇心条目已被更新，请改用 currentVersion 重试，或先调用 read_curiosity 查看最新内容。',
+  CURIOSITY_NOT_FOUND:'未找到该好奇心条目 ID，请先用 read_curiosity 查询现有 ID，或省略 id 新建条目。',
+  CODEX_NATIVE_GIF_NOT_ENABLED:'当前未启用原生 GIF 生图；需要静态图请去掉动图要求，需要动效请改用 generate_video。',
+  TOOL_RESULT_NOT_FOUND:'未找到该 resultId，只能继续读取本轮工具返回的真实 resultId，不能传 call_id 或历史轮次 ID。',
+  QQ_MEDIA_NOT_AVAILABLE:'当前会话找不到该已收藏表情/媒体 ID，请先用 find_memes 或 list_images 查询真实可用 ID。',
+  IMAGE_REFERENCE_NOT_AVAILABLE:'该图片 ID 在当前图库不可用，请先用 list_images 核对有效 ID。',
+  INVALID_TOOL_ARGS:'工具参数缺失必填项、包含未定义字段或类型不符，请按该工具参数说明重新填写。',
+  INVALID_TOOL_JSON:'工具参数必须是完整的 JSON 对象，请补全引号、括号和字段后再调用。',
+  TIEBA_THREAD_ID_REQUIRED:'该贴吧链接缺少有效的帖子 ID（/p/<数字>），请传入完整帖子或楼层链接。',
+  WEB_HTTP_403:'目标站点拒绝访问（HTTP 403），无法读取该链接，可换其他来源或跳过。',
+  WEB_HTTP_404:'目标页面不存在（HTTP 404），请检查链接或跳过。',
+  BILIBILI_SUBMIT_NOT_OBSERVED:'未能确认发动态提交成功（未观测到发布请求或正文校验未匹配），请结合 blockedReason 排查，切勿盲目重复发布。',
+};
+
+/** Add hints to receipts returned as data as well as to thrown errors. */
+export function withToolErrorHints(value:unknown):any{
+  if(typeof value==='string'&&Object.hasOwn(DEFAULT_ERROR_HINTS,value))return {error:value,hint:DEFAULT_ERROR_HINTS[value]};
+  if(!value||typeof value!=='object'||Array.isArray(value))return value;
+  const receipt=value as Record<string,any>;
+  let out=receipt;
+  if(typeof receipt.error==='string'&&Object.hasOwn(DEFAULT_ERROR_HINTS,receipt.error)&&
+     !receipt.reason&&!receipt.hint&&!receipt.issue?.reason){
+    out={...out,hint:DEFAULT_ERROR_HINTS[receipt.error]};
+  }
+  for(const key of ['images','unavailable']){
+    if(!Array.isArray(receipt[key]))continue;
+    const items=receipt[key].map(withToolErrorHints);
+    if(items.some((item:unknown,index:number)=>item!==receipt[key][index]))out={...out,[key]:items};
+  }
+  return out;
+}
+
+export function toolArgumentError(field:string,reason:string){
+  return new ProviderError('INVALID_TOOL_ARGS',{field,reason});
+}
+
 export function toolFailure(e:unknown,stage:string){
   const err=e as {diagnostic?:Record<string,unknown>;code?:string;cause?:{code?:string}};
   const details=err?.diagnostic??{};
@@ -17,12 +58,13 @@ export function toolFailure(e:unknown,stage:string){
     else if((key==='availableSections'||key==='protocolIssues')&&Array.isArray(value))out[key]=value.filter(v=>typeof v==='string').slice(0,16).map(v=>diagnosticSafe(v.slice(0,120)));
   }
   if(Array.isArray(details.issues))out.protocolIssues=details.issues.filter(v=>typeof v==='string').slice(0,8).map(v=>diagnosticSafe(v.slice(0,120)));
+  if(Array.isArray(details.didYouMean))out.didYouMean=imageRefSuggestions(details.didYouMean);
   const name=e instanceof Error?e.name:undefined;
-  if(name==='TimeoutError'||name==='AbortError')out.reason=name==='TimeoutError'?'timeout':'aborted';
-  if(e instanceof TypeError&&e.message==='fetch failed')out.reason='network_request_failed';
+  if(!out.reason&&(name==='TimeoutError'||name==='AbortError'))out.reason=name==='TimeoutError'?'timeout':'aborted';
+  if(!out.reason&&e instanceof TypeError&&e.message==='fetch failed')out.reason='network_request_failed';
   const native=err?.cause?.code??err?.code;
   if(typeof native==='string'&&/^(?:E[A-Z0-9]+|UND_ERR_[A-Z_]+)$/.test(native))out.nativeCode=native;
-  return out as Record<string,any>&{error:string;stage:string};
+  return withToolErrorHints(out) as Record<string,any>&{error:string;stage:string};
 }
 
 export function toolArgs(raw:string){
@@ -32,6 +74,10 @@ export function toolArgs(raw:string){
 
 export function actionState(value:any):string{
   if(value?.deliveryStatus==='queued'||value?.queued===true)return 'queued';
+  if(value?.pending===true&&value?.isError===false){
+    if(value.deliveryStatus==='leased')return 'running';
+    if(value.deliveryStatus==='unknown')return 'unconfirmed';
+  }
   if(value?.deliveryStatus==='running'&&value?.submissionStatus==='running')return 'running';
   if(value?.deliveryStatus==='cancelled'||value?.deliveryStatus==='skipped')return value.deliveryStatus;
   if(value?.visibility==='removed_by_system'||value?.deliveryStatus==='deleted')return 'deleted';
@@ -82,6 +128,7 @@ export class UnreadFeedback {
   }
   record(tool:string,value:any){
     if(!value||typeof value!=='object')return;
+    if(value.pending===true&&value.isError===false)return;
     const failure=value.memory?.ok===false?value.memory:value;
     const items=Array.isArray(value.images)?value.images.filter((x:any)=>x?.error||x?.deliveryStatus==='unconfirmed'):[];
     if(['completed','accepted','queued','running','cancelled','skipped'].includes(actionState(value)))return;
@@ -96,7 +143,8 @@ export class UnreadFeedback {
       if(Array.isArray(v.availableSources))compact.availableSources=v.availableSources.filter((x:any)=>typeof x==='string').slice(0,8).map((x:string)=>diagnosticSafe(x.slice(0,2048)));
       if(Array.isArray(v.invalidSources))compact.invalidSources=v.invalidSources.slice(0,4).map((x:any)=>({index:x?.index,reason:diagnosticSafe(String(x?.reason??'').slice(0,160)),value:diagnosticSafe(String(x?.value??'').slice(0,2048))}));
       if(v.issue)compact.issue={field:diagnosticSafe(String(v.issue.field??'').slice(0,80)),reason:diagnosticSafe(String(v.issue.reason??'').slice(0,250))};
-      return compact;
+      if(Array.isArray(v.didYouMean))compact.didYouMean=imageRefSuggestions(v.didYouMean);
+      return withToolErrorHints(compact);
     };
     const receipt=summary(failure);if(failure.receipt)receipt.receipt=summary(failure.receipt);
     if(items.length)receipt.items=items.slice(0,12).map(summary);

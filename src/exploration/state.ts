@@ -2,6 +2,7 @@ import {randomUUID,randomInt} from 'node:crypto';
 import {redact,type Store} from '../storage/db.js';
 import {sanitizeGroupName} from '../memory/group-names.js';
 import {ProviderError} from '../diagnostics.js';
+import {toolArgumentError} from '../agent/tool-feedback.js';
 import {FishError} from '../types.js';
 import {conversationAllowed,type Config} from '../config.js';
 import {publicUrl} from '../search/provider.js';
@@ -12,8 +13,14 @@ import type {PublishInput} from '../tieba/posting.js';
 import {importExplorationLinks,rememberExplorationLinks} from './links.js';
 
 export const random=()=>randomInt(0,0x100000000)/0x100000000;
-export type ExplorationSettings={enabled:boolean;tiebaPatrol:boolean;owner:string;minMinutes:number;maxMinutes:number;probability:number;maxRunMinutes:number;runTokens:number;allowImages:boolean;allowPublicPosts:boolean};
-export const explorationDefaults:ExplorationSettings={enabled:false,tiebaPatrol:true,owner:'',minMinutes:9,maxMinutes:11,probability:0.028,maxRunMinutes:60,runTokens:0,allowImages:false,allowPublicPosts:false};
+export type ExplorationSettings={
+  enabled:boolean;tiebaPatrol:boolean;tiebaPatrolIntervalMinutes:number;tiebaReplyWatch:boolean;tiebaReplyDelayMinutes:number;allowTiebaPosts:boolean;
+  owner:string;minMinutes:number;maxMinutes:number;probability:number;maxRunMinutes:number;runTokens:number;allowImages:boolean;allowPublicPosts:boolean;
+};
+export const explorationDefaults:ExplorationSettings={
+  enabled:false,tiebaPatrol:true,tiebaPatrolIntervalMinutes:5,tiebaReplyWatch:true,tiebaReplyDelayMinutes:5,allowTiebaPosts:true,
+  owner:'',minMinutes:9,maxMinutes:11,probability:0.028,maxRunMinutes:60,runTokens:0,allowImages:false,allowPublicPosts:false,
+};
 export const interval=(s:ExplorationSettings,rng=random)=>Math.round((s.minMinutes+(s.maxMinutes-s.minMinutes)*rng())*60000);
 export const expectedPerDay=(s:ExplorationSettings)=>1440/((s.minMinutes+s.maxMinutes)/2)*s.probability;
 export type ExplorationRun={id:string;owner:string;trigger:string;state:string;created:number;started:number|null;finished:number|null;lease:number;lock:string|null;error:string|null;tokens:number;web_tokens:number;web_nano:number;unknown_tokens:number;shared:number;note:string|null;cancel:number;instruction?:string|null};
@@ -55,12 +62,18 @@ function publicEntry(row:any,accounts:readonly string[]=[]){
 }
 export function readCuriosity(store:Store,args:any={},accounts:readonly string[]=[]){
  ensureCuriositySchema(store);
- if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!['id','query','offset','removed'].includes(k))||
-  args.id!==undefined&&(typeof args.id!=='string'||args.id.length>80)||args.removed!==undefined&&typeof args.removed!=='boolean'||
-  !Number.isSafeInteger(args.offset??0)||(args.offset??0)<0||args.query!==undefined&&(typeof args.query!=='string'||args.query.length>200))throw new FishError('INVALID_TOOL_ARGS');
+ if(!args||typeof args!=='object'||Array.isArray(args))throw toolArgumentError('arguments','请传入 JSON 参数对象。');
+ const unknown=Object.keys(args).find(k=>!['id','query','offset','removed'].includes(k));
+ if(unknown!==undefined)throw toolArgumentError(unknown,'read_curiosity 不支持这个字段，请移除。');
+ if(args.id!==undefined&&(typeof args.id!=='string'||args.id.length>80))
+  throw toolArgumentError('id','请填写已有条目的 ID 字符串，最多 80 字符。');
+ if(args.removed!==undefined&&typeof args.removed!=='boolean')throw toolArgumentError('removed','请填写布尔值 true 或 false。');
+ if(!Number.isSafeInteger(args.offset??0)||(args.offset??0)<0)throw toolArgumentError('offset','请填写非负整数分页偏移。');
+ if(args.query!==undefined&&(typeof args.query!=='string'||args.query.length>200))
+  throw toolArgumentError('query','请填写最多 200 字符的检索文本。');
  if(args.id){
   const row=store.db.prepare('SELECT * FROM curiosity_entries WHERE id=?').get(args.id);
-  if(!row)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry'});
+  if(!row)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry',field:'id'});
   const revisions=store.db.prepare('SELECT version,at,entry FROM curiosity_revisions WHERE id=? ORDER BY version DESC LIMIT 10').all(args.id);
   return {entry:publicEntry(row,accounts),revisions:revisions.map(r=>({version:r.version,at:r.at,entry:publicEntry(JSON.parse(String(r.entry)),[...accounts,String(row.conversation??'')])}))};
  }
@@ -70,11 +83,17 @@ export function readCuriosity(store:Store,args:any={},accounts:readonly string[]
 }
 export function writeCuriosity(store:Store,run:string,args:any,now=Date.now(),origin?:CuriosityOrigin){
  ensureCuriositySchema(store);
- if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!['id','version','title','content','sources','remove'].includes(k))||args.id!==undefined&&typeof args.id!=='string'||args.remove!==undefined&&typeof args.remove!=='boolean')throw new FishError('INVALID_TOOL_ARGS');
+ if(!args||typeof args!=='object'||Array.isArray(args))throw toolArgumentError('arguments','请传入 JSON 参数对象。');
+ const unknown=Object.keys(args).find(k=>!['id','version','title','content','sources','remove'].includes(k));
+ if(unknown!==undefined)throw toolArgumentError(unknown,'write_curiosity 不支持这个字段，请移除。');
+ if(args.id!==undefined&&typeof args.id!=='string')throw toolArgumentError('id','请填写已有条目的 ID 字符串，或省略以新建条目。');
+ if(args.remove!==undefined&&typeof args.remove!=='boolean')throw toolArgumentError('remove','请填写布尔值 true 或 false。');
  const write=()=>{
   const old=args.id?store.db.prepare('SELECT * FROM curiosity_entries WHERE id=?').get(args.id):undefined;
-  if(args.id&&!old)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry'});
-  if(old&&args.version!==old.version)throw new ProviderError('CURIOSITY_VERSION_CHANGED',{stage:'check_entry_version',currentVersion:old.version,submittedVersion:Number.isSafeInteger(args.version)?args.version:null});
+  if(args.id&&!old)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry',field:'id'});
+  if(old&&args.version!==old.version)throw new ProviderError('CURIOSITY_VERSION_CHANGED',{
+   stage:'check_entry_version',field:'version',currentVersion:old.version,submittedVersion:Number.isSafeInteger(args.version)?args.version:null,
+  });
   const title=args.title??old?.title,content=args.content??old?.content,sources=args.sources??(old?JSON.parse(String(old.sources)):[]);
   if(typeof title!=='string'||!title.trim()||title.length>200||typeof content!=='string'||content.length>32000||!Array.isArray(sources)||sources.length>50||sources.some(u=>typeof u!=='string'||u.length>8192||!publicUrl(u)))throw new FishError('CURIOSITY_ENTRY_INVALID');
   const id=old?.id??randomUUID(),version=Number(old?.version??0)+1,originKind=origin?.originKind??old?.origin_kind??'exploration',
@@ -112,7 +131,9 @@ export class ExplorationState{
   save(input:any){
     const previous=this.settings(),s={...previous,...input};
     if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!Object.hasOwn(explorationDefaults,k))||
-      ['enabled','tiebaPatrol','allowImages','allowPublicPosts'].some(k=>typeof s[k]!=='boolean')||typeof s.owner!=='string'||s.owner!==''&&!/^[1-9]\d{0,19}$/.test(s.owner)||
+      ['enabled','tiebaPatrol','tiebaReplyWatch','allowTiebaPosts','allowImages','allowPublicPosts'].some(k=>typeof s[k]!=='boolean')||typeof s.owner!=='string'||s.owner!==''&&!/^[1-9]\d{0,19}$/.test(s.owner)||
+      !Number.isInteger(s.tiebaPatrolIntervalMinutes)||s.tiebaPatrolIntervalMinutes<1||s.tiebaPatrolIntervalMinutes>1440||
+      !Number.isInteger(s.tiebaReplyDelayMinutes)||s.tiebaReplyDelayMinutes<0||s.tiebaReplyDelayMinutes>1440||
       !Number.isFinite(s.minMinutes)||s.minMinutes<0.1||s.minMinutes>10080||!Number.isFinite(s.maxMinutes)||s.maxMinutes<s.minMinutes||s.maxMinutes>10080||
       !Number.isFinite(s.probability)||s.probability<0||s.probability>1||!Number.isFinite(s.maxRunMinutes)||s.maxRunMinutes<1||s.maxRunMinutes>1440||
       !Number.isSafeInteger(s.runTokens)||s.runTokens<0||s.runTokens>10000000)throw new FishError('EXPLORATION_SETTINGS_INVALID');
@@ -120,6 +141,9 @@ export class ExplorationState{
     this.store.transaction(()=>{
       this.store.setMeta('exploration:settings',JSON.stringify(s));
       this.store.db.prepare('UPDATE exploration_schedule SET next_check=? WHERE id=1').run(s.enabled?this.now()+interval(s,this.rng):null);
+      if(previous.tiebaReplyDelayMinutes!==s.tiebaReplyDelayMinutes&&this.store.db.prepare('PRAGMA table_info(tieba_reply_events)').all().length){
+        this.store.db.prepare('UPDATE tieba_reply_events SET due=detected+? WHERE run_id IS NULL').run(s.tiebaReplyDelayMinutes*60_000);
+      }
       if(previous.enabled&&!s.enabled||s.owner!==previous.owner)this.store.db.prepare(`UPDATE exploration_runs SET cancel=1 WHERE ${active}`).run();
     });return this.status();
   }
@@ -214,14 +238,15 @@ export class ExplorationState{
   observations(id:string,offset=0){const rows=this.store.db.prepare('SELECT step,tool,data,at FROM exploration_observations WHERE run_id=? ORDER BY step LIMIT 11 OFFSET ?').all(id,offset) as any[];return {observations:rows.slice(0,10).map(r=>({...r,...JSON.parse(r.data),data:undefined})),nextOffset:rows.length>10?offset+10:null};}
   status(){
     const s=this.settings(),eventColumns=this.store.db.prepare('PRAGMA table_info(tieba_reply_events)').all();
+    const tiebaEnabled=this.cfg().enabled&&this.cfg().search&&s.enabled;
     const notificationStatus=(kind:'reply'|'mention')=>{
       const watch=JSON.parse(this.store.getMeta('tieba:'+kind+'-watch')??'null');
       const pending=eventColumns.some(column=>column.name==='kind')?this.store.db.prepare('SELECT count(*) AS count,min(due) AS due FROM tieba_reply_events WHERE run_id IS NULL AND owner=? AND account=? AND kind=?').get(s.owner,watch?.account??'',kind):null;
-      return {lastCheck:watch?.lastCheck??null,lastError:watch?.lastError??null,paused:watch?.pausedAt!==undefined,pending};
+      return {enabled:tiebaEnabled&&s.tiebaReplyWatch,lastCheck:watch?.lastCheck??null,lastError:watch?.lastError??null,paused:watch?.pausedAt!==undefined,pending};
     };
     return {settings:s,expectedPerDay:expectedPerDay(s),schedule:this.store.db.prepare('SELECT * FROM exploration_schedule WHERE id=1').get(),
       tiebaReplies:notificationStatus('reply'),tiebaMentions:notificationStatus('mention'),
-      tiebaPatrol:{...tiebaPatrolStatus(this.store),enabled:this.cfg().enabled&&this.cfg().search&&s.enabled&&s.tiebaPatrol},
+      tiebaPatrol:{...tiebaPatrolStatus(this.store,s.tiebaPatrolIntervalMinutes*60_000),enabled:tiebaEnabled&&s.tiebaPatrol},
       tiebaRedDot:tiebaReplyBadge(this.store),
       tiebaDailyPost:dailyPostHint(this.store,this.now()),
       active:this.store.db.prepare(`SELECT * FROM exploration_runs WHERE ${active}`).get()??null,last:this.store.db.prepare('SELECT * FROM exploration_runs ORDER BY created DESC LIMIT 1').get()??null,

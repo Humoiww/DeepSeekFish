@@ -4,7 +4,7 @@ import type { Message } from '../types.js';
 
 export class Store {
   db: DatabaseSync;
-  constructor(root: string, filename='fish.sqlite') {
+  constructor(readonly root: string, filename='fish.sqlite') {
     if(!/^[a-z-]+\.sqlite$/.test(filename))throw new Error('INVALID_DATABASE_NAME');
     this.db = new DatabaseSync(safePath(root, 'runtime/data/'+filename));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;

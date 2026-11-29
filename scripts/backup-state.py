@@ -23,8 +23,19 @@ VERSION = 2
 LARGE_FILE = 90 * 1024 * 1024
 PART_SIZE = 48 * 1024 * 1024
 DATA_FILES = ('persona.json', 'qq-settings.json', 'qq-enabled', 'daily-news.json', 'daily-qzone.json', 'tieba-sections.json')
-DATABASES = ('runtime/data/knowledge.sqlite', 'runtime/data/fish.sqlite', 'runtime/data/webui.sqlite', 'runtime/tieba-account/actions.sqlite')
-TREES = ('personas', 'assets', 'src', 'scripts', 'deploy', 'runtime/memory', 'runtime/logs', 'runtime/outputs', 'runtime/workspace', 'runtime/character')
+DATABASES = ('runtime/data/knowledge.sqlite', 'runtime/data/fish.sqlite',
+             'runtime/data/webui.sqlite', 'runtime/data/external-people.sqlite',
+             'runtime/tieba-account/actions.sqlite')
+MIGRATION_DATABASES = {
+    'migration/bilibili/receipts.sqlite': ('/srv/deepseekfish/capture/state/bilibili-tools/receipts.sqlite', None),
+    'migration/development/history.sqlite': ('/srv/deepseekfish/development/runtime/data/development.sqlite',
+        "UPDATE development SET body=json_remove(body,'$.grant')"),
+    'migration/windows-workspace/history.sqlite': ('/var/lib/private/deepseekfish-windows-workspace/jobs.sqlite',
+        'UPDATE windows_jobs SET lease_token=NULL'),
+}
+TREES = ('personas', 'assets', 'src', 'scripts', 'deploy', 'runtime/memory', 'runtime/logs',
+         'runtime/outputs', 'runtime/workspace', 'runtime/character', 'runtime/data/qq-videos',
+         'runtime/data/development-activity')
 ROOT_FILES = ('package.json', 'package-lock.json', 'tsconfig.json', 'AGENTS.md', 'README.md', 'LICENSE')
 TIEBA_FILES = ('publishing.json', 'publishing-web.json', 'moderator-permission.json', 'publication-work.json', 'moderator-work.json', 'verified-capabilities.json')
 DENIED_NAMES = {'auth.json', 'credentials.json', 'onebot-credentials.json', 'webui-secrets.json', 'login-secrets.json', 'admin-token', 'webui-admin-token'}
@@ -69,7 +80,10 @@ def safe_relative(name):
 
 def allowed(name):
     safe_relative(name)
-    return name in ROOT_FILES or name == 'config/local.json' or name in DATABASES or name in ['runtime/data/' + v for v in DATA_FILES] or name in ['runtime/tieba-account/' + v for v in TIEBA_FILES] or any(name.startswith(t + '/') for t in TREES)
+    return (name in ROOT_FILES or name == 'config/local.json' or name in DATABASES or name in MIGRATION_DATABASES
+            or name in ['runtime/data/' + v for v in DATA_FILES]
+            or name in ['runtime/tieba-account/' + v for v in TIEBA_FILES]
+            or any(name.startswith(t + '/') for t in TREES))
 
 
 def git_env(work):
@@ -128,20 +142,43 @@ def inputs(root):
                     yield file
 
 
-def database_snapshot(source, target, temporary):
+def database_snapshot(source, target, database, sanitize=None):
     no_links(source)
-    database = temporary / source.parent.name / source.name
     database.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(source.as_uri() + '?mode=ro', uri=True, timeout=10) as src, sqlite3.connect(database) as dst:
         src.backup(dst, pages=256, sleep=.05)
     target.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(database) as db, target.open('w', encoding='utf-8') as f:
+        if sanitize:
+            db.execute('PRAGMA secure_delete=ON')
+            db.execute(sanitize)
+            db.commit()
+            db.execute('VACUUM')
+        if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+            raise RuntimeError('Invalid SQLite snapshot: ' + source.name)
         for line in db.iterdump():
             f.write(line + '\n')
         for pragma in ('user_version', 'application_id'):
             f.write('PRAGMA ' + pragma + '=' + str(int(db.execute('PRAGMA ' + pragma).fetchone()[0])) + ';\n')
     target.chmod(0o600)
     return database
+
+
+def split_if_large(file, state, splits):
+    size = file.stat().st_size
+    if size <= LARGE_FILE:
+        return size
+    parts = []
+    with file.open('rb') as source:
+        number = 1
+        while block := source.read(PART_SIZE):
+            part = file.with_name(file.name + '.part-' + str(number).zfill(3))
+            part.write_bytes(block)
+            parts.append(part.relative_to(state).as_posix())
+            number += 1
+    file.unlink()
+    splits.append({'path': file.relative_to(state).as_posix(), 'parts': parts, 'bytes': size})
+    return size
 
 
 def timestamp(value):
@@ -322,7 +359,7 @@ def require_private_repository(config):
             raise RuntimeError('Could not confirm repository privacy: HTTP ' + str(e.code)) from None
 
 
-def run(root, work):
+def run(root, work, migration=False):
     root = root.resolve()
     no_links(root)
     no_links(work)
@@ -353,12 +390,27 @@ def run(root, work):
                 state = stage / 'state'
                 state.mkdir()
                 databases = {}
-                for relative in DATABASES:
-                    source = root / relative
+                sources = {relative: (root / relative, None) for relative in DATABASES}
+                if migration:
+                    sources.update({relative: (Path(source), sanitize)
+                                    for relative, (source, sanitize) in MIGRATION_DATABASES.items()})
+                for relative, (source, sanitize) in sources.items():
                     if source.is_file():
-                        databases[relative] = database_snapshot(source, state / (relative + '.sql'), stage / 'databases')
-                        file_count += 1
-                        total_bytes += (state / (relative + '.sql')).stat().st_size
+                        target = state / relative
+                        sql = target.with_suffix('.sqlite.sql')
+                        database = database_snapshot(source, sql, stage / 'databases' / relative, sanitize)
+                        databases[relative] = database
+                        shutil.copyfile(database, target)
+                        os.utime(target, ns=(source.stat().st_mtime_ns, source.stat().st_mtime_ns))
+                        file_count += 2
+                        total_bytes += split_if_large(target, state, splits)
+                        # The binary snapshot is authoritative. Keep readable SQL
+                        # where it fits in GitHub's per-file limit.
+                        if sql.stat().st_size > LARGE_FILE:
+                            sql.unlink()
+                            file_count -= 1
+                        else:
+                            total_bytes += sql.stat().st_size
                 for source in inputs(root):
                     relative = source.relative_to(root).as_posix()
                     target = state / relative
@@ -367,17 +419,7 @@ def run(root, work):
                     total_bytes += info['bytes']
                     if relative.startswith('runtime/logs/exploration/'):
                         receipts[relative] = info
-                    if info['bytes'] > LARGE_FILE:
-                        parts = []
-                        with target.open('rb') as f:
-                            number = 1
-                            while block := f.read(PART_SIZE):
-                                part = target.with_name(target.name + '.part-' + str(number).zfill(3))
-                                part.write_bytes(block)
-                                parts.append(part.relative_to(state).as_posix())
-                                number += 1
-                        target.unlink()
-                        splits.append({'path': relative, 'parts': parts, 'bytes': info['bytes']})
+                    split_if_large(target, state, splits)
                 dates = daily_records(repo, state, databases, captured)
                 deployment = read_json(root / 'runtime/logs/tieba-deployment.json') if (root / 'runtime/logs/tieba-deployment.json').exists() else {}
                 info = {'version': VERSION, 'createdAt': captured, 'timezone': 'Asia/Hong_Kong', 'encrypted': False, 'credentialsIncluded': False, 'sourceRevision': deployment.get('revision'), 'sourceModified': deployment.get('workingTreeModified'), 'fileCount': file_count, 'payloadBytes': total_bytes, 'databases': list(databases), 'splitFiles': splits, 'consistency': 'Online snapshot per SQLite database; normal files copied with change detection.'}
@@ -437,6 +479,7 @@ def materialize(repo, output):
         raise RuntimeError('This is not a readable v2 backup. For the first v1 backup, checkout its original commit and use that commit\'s tools/backup-state.py.')
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     split_paths = {p for entry in metadata.get('splitFiles', []) for p in entry['parts']}
+    split_targets = {entry['path'] for entry in metadata.get('splitFiles', [])}
     database_paths = set(metadata['databases'])
     for base, directories, files in os.walk(state, followlinks=False):
         for name in files:
@@ -447,6 +490,8 @@ def materialize(repo, output):
             database = relative[:-4] if relative.endswith('.sql') and relative[:-4] in database_paths else None
             if not allowed(database or relative):
                 raise RuntimeError('Restore path outside the backup scope')
+            if database and ((state / database).is_file() or database in split_targets):
+                continue
             no_links(source)
             target = output.joinpath(*safe_relative(database or relative).parts)
             no_links(target)
@@ -480,6 +525,14 @@ def materialize(repo, output):
                     shutil.copyfileobj(part, out)
         if target.stat().st_size != entry['bytes']:
             raise RuntimeError('Incomplete split file')
+        target.chmod(0o600)
+    for database in database_paths:
+        target = output.joinpath(*safe_relative(database).parts)
+        if not target.is_file() or not allowed(database):
+            raise RuntimeError('Missing or invalid SQLite snapshot: ' + database)
+        with sqlite3.connect(target.as_uri() + '?mode=ro', uri=True) as db:
+            if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                raise RuntimeError('Corrupt SQLite snapshot: ' + database)
     write_json(output / 'backup-restored.json', {'version': VERSION, 'createdAt': metadata['createdAt'], 'materializedAt': now(), 'credentialsIncluded': False})
     print('Backup materialized into: ' + str(output))
 
@@ -492,6 +545,8 @@ def main():
         p = sub.add_parser(action)
         p.add_argument('--root', type=Path, default=Path('/srv/deepseekfish/app'))
         p.add_argument('--work', type=Path)
+        if action == 'run':
+            p.add_argument('--migration', action='store_true', help='Include the stopped VPS service databases for migration.')
     p = sub.add_parser('materialize')
     p.add_argument('--repository', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
@@ -501,7 +556,7 @@ def main():
     else:
         work = args.work or args.root / 'runtime/backup'
         if args.action == 'run':
-            run(args.root, work)
+            run(args.root, work, args.migration)
         else:
             print((work / 'status.json').read_text() if (work / 'status.json').exists() else '{"state":"not_run"}')
 

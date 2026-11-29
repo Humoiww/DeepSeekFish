@@ -360,7 +360,7 @@ function fillAffectForm(settings){
     else if(value!==undefined)input.value=value;
   }
 }
-function settings(){if(!state)return;closeDrawers(false);refreshConnectionForm();$('daily-cny').value=state.settings.dailyCny;$('group-daily-cny').value=state.settings.groupDailyCny??0;$('search-enabled').checked=state.settings.search;for(const [id,key] of [['group-chat-search','groupChatSearch'],['curiosity-public-search','curiosityPublicSearch'],['curiosity-auto-summary','curiosityAutoSummary']])$(id).checked=state.settings[key]!==false;$('codex-enabled').checked=state.settings.codexQueue;$('codex-enabled').disabled=state.codexImageOnly===true;$('settings-error').textContent='';$('affect-error').textContent='';fillAffectForm(state.companion?.settings);settingsTab('connection-tab');$('settings-dialog').showModal();}
+function settings(){if(!state)return;closeDrawers(false);refreshConnectionForm();$('daily-cny').value=state.settings.dailyCny;$('group-daily-cny').value=state.settings.groupDailyCny??0;$('vision-mode').value=state.settings.visionMode??'codex';$('search-enabled').checked=state.settings.search;for(const [id,key] of [['group-chat-search','groupChatSearch'],['curiosity-public-search','curiosityPublicSearch'],['curiosity-auto-summary','curiosityAutoSummary']])$(id).checked=state.settings[key]!==false;$('codex-enabled').checked=state.settings.codexQueue;$('codex-enabled').disabled=state.codexImageOnly===true;$('settings-error').textContent='';$('affect-error').textContent='';fillAffectForm(state.companion?.settings);settingsTab('connection-tab');$('settings-dialog').showModal();}
 $('refresh-quota').onclick=async()=>{const button=$('refresh-quota');button.disabled=true;try{renderStatus(await api('codex-quota/refresh',{}));}catch(e){toast(explain(e.message));}finally{button.disabled=false;}};
 for(const [id,path,render] of [
   ['refresh-deepseek-balance','deepseek-balance/refresh',renderDeepSeekBalance],
@@ -397,7 +397,7 @@ $('qq-form').onsubmit=async e=>{e.preventDefault();const button=e.submitter;butt
   finally{button.disabled=false;}
 };
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>$(b.dataset.close).close();
-$('settings-form').onsubmit=async e=>{e.preventDefault();const button=e.submitter;button.disabled=true;try{renderStatus(await api('settings',{...connectionDraft(),usdToCny:Number($('usd-to-cny').value),dailyCny:Number($('daily-cny').value),groupDailyCny:Number($('group-daily-cny').value),search:$('search-enabled').checked,groupChatSearch:$('group-chat-search').checked,curiosityPublicSearch:$('curiosity-public-search').checked,curiosityAutoSummary:$('curiosity-auto-summary').checked,codexQueue:$('codex-enabled').checked}));$('api-key').value='';$('settings-dialog').close();toast('连接设置已保存，尚未发起模型请求。');}catch(err){$('settings-error').textContent=explain(err.message);}finally{button.disabled=false;}};
+$('settings-form').onsubmit=async e=>{e.preventDefault();const button=e.submitter;button.disabled=true;try{renderStatus(await api('settings',{...connectionDraft(),usdToCny:Number($('usd-to-cny').value),dailyCny:Number($('daily-cny').value),groupDailyCny:Number($('group-daily-cny').value),visionMode:$('vision-mode').value,search:$('search-enabled').checked,groupChatSearch:$('group-chat-search').checked,curiosityPublicSearch:$('curiosity-public-search').checked,curiosityAutoSummary:$('curiosity-auto-summary').checked,codexQueue:$('codex-enabled').checked}));$('api-key').value='';$('settings-dialog').close();toast('连接设置已保存，尚未发起模型请求。');}catch(err){$('settings-error').textContent=explain(err.message);}finally{button.disabled=false;}};
 $('connection-tab').onclick=()=>settingsTab('connection-tab');
 $('affect-tab').onclick=()=>settingsTab('affect-tab');
 $('settings-tabs').onkeydown=e=>{
@@ -492,10 +492,15 @@ async function start(){
 }
 void start();setInterval(async()=>{if((token||tailnetOwner)&&!$('auth-dialog').open){try{renderStatus(await api('status'));}catch{}}},6000);
 
-let personaRevision='',promptView;
-function personaTab(edit){
-  $('persona-editor').hidden=!edit;$('persona-viewer').hidden=edit;$('persona-save').hidden=!edit;
-  $('persona-edit-tab').setAttribute('aria-pressed',String(edit));$('persona-view-tab').setAttribute('aria-pressed',String(!edit));
+let personaRevision='',promptView,codexDefaults;
+const personaTabs=[['edit','persona-editor'],['view','persona-viewer'],['codex','persona-codex']];
+function personaTab(tab){
+  for(const [name,panel] of personaTabs){
+    $(panel).hidden=name!==tab;
+    $('persona-'+name+'-tab').setAttribute('aria-pressed',String(name===tab));
+  }
+  $('persona-save').hidden=tab==='view';
+  $('persona-save').textContent=tab==='codex'?'保存 Codex 提示词':'保存人格';
 }
 function addPersonaBlock(block={title:'补充',text:''}){
   const container=$('persona-blocks'),generated=block.kind==='kaomoji';
@@ -514,28 +519,44 @@ function addPersonaBlock(block={title:'补充',text:''}){
   container.append(box);
 }
 function renderPromptView(){
-  if(!promptView)return;const channel=$('prompt-channel').value,system=promptView.systems?.[channel]??'';
-  $('prompt-system').value=system;$('prompt-info').textContent='知识库 '+(promptView.knowledge?.tokens??0)+' / 5000 tokens。末尾颜文字为本次预览抽样，动态上下文及实际抽样见下方请求记录。';
+  if(!promptView)return;
+  const channel=$('prompt-channel').value,codex=channel==='codexVision';
+  $('prompt-system-label').textContent=codex?'已保存的 Codex 识图指令':'已保存的静态开头与末尾人格';
+  $('prompt-system').value=(codex?promptView.codexVision:promptView.systems?.[channel])??'';
+  $('prompt-history').hidden=codex;
+  $('prompt-refresh').hidden=codex;
+  $('prompt-info').textContent=codex?'预览包含程序附加的 JSON 格式。实际调用也会附带只读安全指令。':'知识库 '+(promptView.knowledge?.tokens??0)+' / 5000 tokens。末尾颜文字为本次预览抽样，动态上下文及实际抽样见下方请求记录。';
   const latest=promptView.latest?.[channel];
   $('prompt-record-info').textContent=latest?'实际调用时间：'+quotaTime(latest.at/1000)+'。下方保留该次发送的文本、工具与参数。':'更新后这个入口尚无请求记录。下一次调用会自动记录，不为查看提示词额外调用模型。';
   $('prompt-record').value=latest?JSON.stringify(latest.request,null,2):'';
 }
 async function refreshPromptView(){promptView=await api('prompts');renderPromptView();}
 async function loadPersona(){
-  personaRevision='';promptView=undefined;$('persona-error').textContent='';$('persona-saved').textContent='';$('persona-loading').hidden=false;$('persona-retry').hidden=true;
-  $('persona-save').disabled=true;$('persona-edit-tab').disabled=true;$('persona-view-tab').disabled=true;$('persona-editor').hidden=true;$('persona-viewer').hidden=true;
+  personaRevision='';promptView=undefined;codexDefaults=undefined;$('persona-error').textContent='';$('persona-saved').textContent='';$('persona-loading').hidden=false;$('persona-retry').hidden=true;
+  $('persona-save').disabled=true;
+  for(const [name,panel] of personaTabs){$('persona-'+name+'-tab').disabled=true;$(panel).hidden=true;}
   try{
     const [config,prompts]=await Promise.all([api('persona'),api('prompts')]);
     personaRevision=config.revision;promptView=prompts;$('persona-blocks').replaceChildren();config.blocks.forEach(addPersonaBlock);$('persona-appearance').value=config.appearance;
     $('persona-voice-examples').value=config.voiceExamples??'';
-    renderPromptView();personaTab(true);$('persona-save').disabled=false;$('persona-edit-tab').disabled=false;$('persona-view-tab').disabled=false;
+    codexDefaults=config.codexDefaults;
+    fillCodexPrompts(config);
+    renderPromptView();personaTab('edit');$('persona-save').disabled=false;
+    for(const [name] of personaTabs)$('persona-'+name+'-tab').disabled=false;
   }catch(e){$('persona-error').textContent='人格与提示词未加载：'+explain(e.message);$('persona-retry').hidden=false;}
   finally{$('persona-loading').hidden=true;}
 }
 $('persona-button').onclick=()=>{closeDrawers(false);$('persona-dialog').showModal();$('persona-dialog').scrollTop=0;void loadPersona();};
 $('persona-retry').onclick=loadPersona;
-$('persona-edit-tab').onclick=()=>personaTab(true);
-$('persona-view-tab').onclick=()=>{personaTab(false);renderPromptView();};
+function fillCodexPrompts(config){
+  $('persona-codex-vision').value=config.codexVisionPrompt??'';
+  $('persona-codex-image').value=config.codexImageGuidance??'';
+}
+$('persona-edit-tab').onclick=()=>personaTab('edit');
+$('persona-view-tab').onclick=()=>{personaTab('view');renderPromptView();};
+$('persona-codex-tab').onclick=()=>personaTab('codex');
+$('persona-codex-reset-vision').onclick=()=>{$('persona-codex-vision').value=codexDefaults?.codexVisionPrompt??'';};
+$('persona-codex-reset-image').onclick=()=>{$('persona-codex-image').value=codexDefaults?.codexImageGuidance??'';};
 $('persona-add').onclick=()=>addPersonaBlock();$('prompt-channel').onchange=renderPromptView;
 $('prompt-refresh').onclick=async()=>{try{await refreshPromptView();}catch(e){$('persona-error').textContent=explain(e.message);}};
 async function copyPrompt(id){const text=$(id);try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(text.value);else{text.focus();text.select();if(!document.execCommand('copy'))throw Error();}toast('已复制');}catch{text.focus();text.select();toast('已选中文字，可长按复制');}}
@@ -544,8 +565,9 @@ $('persona-form').onsubmit=async e=>{
   e.preventDefault();const button=$('persona-save');button.disabled=true;$('persona-error').textContent='';$('persona-saved').textContent='';
   try{
     const blocks=[...$('persona-blocks').children].map(box=>({title:box.querySelector('input').value,text:box.querySelector('textarea')?.value??'',kind:box.dataset.kind}));
-    const result=await api('persona',{revision:personaRevision,blocks,appearance:$('persona-appearance').value,voiceExamples:$('persona-voice-examples').value});
-    personaRevision=result.revision;$('persona-saved').textContent='已保存，下一轮对话生效。';await refreshPromptView();
+    const result=await api('persona',{revision:personaRevision,blocks,appearance:$('persona-appearance').value,voiceExamples:$('persona-voice-examples').value,
+      codexVisionPrompt:$('persona-codex-vision').value,codexImageGuidance:$('persona-codex-image').value});
+    personaRevision=result.revision;fillCodexPrompts(result);$('persona-saved').textContent='已保存，下次调用生效。';await refreshPromptView();
   }
   catch(err){$('persona-error').textContent=explain(err.message);}finally{button.disabled=false;}
 };

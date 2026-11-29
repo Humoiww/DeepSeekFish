@@ -20,7 +20,7 @@ import {webTools,browseTools} from '../search/tools.js';
 import {searchEvidence,type SearchService,type WebCharge} from '../search/provider.js';
 import {browsePage,downloadWebImage} from '../search/public-web.js';
 import {generatedImage,generatedInfo} from '../image/generated.js';
-import {validateImagePlan} from '../web/images.js';
+import {imageToolPlan} from '../agent/shared-tools.js';
 import {QQImageClient} from './image-client.js';
 import {QQImageLibrary} from './image-library.js';
 import {QQMedia} from './media.js';
@@ -47,7 +47,7 @@ export async function dailyQzoneAgent<T>(o:Options<T>):Promise<T>{
  const finalDescription=publishing?'把你选好的文案和配图公开发到自己的 QQ 空间。':
   o.phase==='preview'?'返回你选好的文案和配图供预览。':'保存你选好的文案和配图，留给零点发布。';
  const final:ModelTool={type:'function',function:{name:finalName,description:finalDescription,parameters:{type:'object',properties:{text:{type:'string',maxLength:1200,description:OUTBOUND_VOICE_HINT},imageId:{type:'string',description:'填图库条目的 id，或 generate_image 返回的 catalogId。'}},required:['text','imageId'],additionalProperties:false}}};
- const generate=qqChatTools(false,cfg().images,false,'background').filter(t=>t.function.name==='generate_image').map(t=>({...t,function:{...t.function,description:'请GPT小姐生图。结果保存到目录并返回catalogId，发布另用publish_qzone；画面和参考图由你选。'}}));
+ const generate=qqChatTools(false,cfg().images,false,'background').filter(t=>t.function.name==='generate_image').map(t=>({...t,function:{...t.function,description:t.function.description+' 空间动态用 publish_qzone 发布。'}}));
  const gallery=imageLibraryTools().filter(tool=>tool.function.name!=='send_image').map(tool=>({
   ...tool,function:{...tool.function,description:tool.function.name==='list_images'
    ? '浏览图库目录。条目的 id 可直接用于配图；需要看图时可用 view_images。生成图按从新到旧排列。'
@@ -95,13 +95,20 @@ export async function dailyQzoneAgent<T>(o:Options<T>):Promise<T>{
        const viewed=library.view('private:'+o.owner,o.owner,args.imageIds);result={images:viewed.images.map(({data,...i}:any)=>i)};
        parts=viewed.images.flatMap(i=>[{type:'text' as const,text:JSON.stringify({imageId:i.id,label:i.label})},{type:'image_url' as const,image_url:{url:'data:'+i.mime+';base64,'+i.data,detail:'high' as const}}]);
       }else if(name==='generate_image'){
-       const {referenceIds=[],remark:_remark,...fields}=args,plan=validateImagePlan(fields),m=message();
-       const image=await o.images.generate(m,plan,cfg().codexTimeoutMs,o.signal,referenceIds);
-       if(image.alreadyRequested&&image.state!=='completed')throw new FishError(image.error??'DAILY_QZONE_IMAGE_UNCONFIRMED');
-       const original=generatedImage(root,image.imageId,cfg().maxArtifactBytes,image.manifest?.name);
-       const receipt={created:true,imageId:image.imageId,catalogId:'generated-'+image.imageId,...generatedInfo(original),conversation:m.group,manifest:image.manifest,deliveryStatus:'not_attempted',references:image.references??[]};
-       const previous=JSON.parse(store.getMeta('qq-image-result:'+image.imageId)??'{}');store.setMeta('qq-image-result:'+image.imageId,JSON.stringify({...receipt,...previous}));
-       result={created:true,catalogId:receipt.catalogId,...generatedInfo(original),saved:true};
+       const {referenceIds,plan,referenceNotes}=imageToolPlan(args),m=message();
+       const image=await o.images.generate(m,plan,cfg().codexTimeoutMs,o.signal,referenceIds,{referenceNotes});
+       if(image.ok===false){
+        result=image;
+       }else{
+        if(image.alreadyRequested&&image.state!=='completed')throw new FishError(image.error??'DAILY_QZONE_IMAGE_UNCONFIRMED');
+        const original=generatedImage(root,image.imageId,cfg().maxArtifactBytes,image.manifest?.name),info=generatedInfo(original);
+        const details={codexNote:image.codexNote,attachedReferenceCount:image.attachedReferenceCount};
+        const receipt={created:true,imageId:image.imageId,catalogId:'generated-'+image.imageId,...info,conversation:m.group,
+          manifest:image.manifest,deliveryStatus:'not_attempted',references:image.references??[],...details};
+        const previous=JSON.parse(store.getMeta('qq-image-result:'+image.imageId)??'{}');
+        store.setMeta('qq-image-result:'+image.imageId,JSON.stringify({...receipt,...previous}));
+        result={created:true,catalogId:receipt.catalogId,...info,...details,saved:true};
+       }
       }else if(name==='download_image'){
        const urls=args.urls??[args.url];if(args.urls&&args.url||!Array.isArray(urls)||!urls.length||urls.length>12||urls.some(u=>typeof u!=='string'))throw new FishError('INVALID_TOOL_ARGS');
        const images=[];for(const url of [...new Set<string>(urls)]){

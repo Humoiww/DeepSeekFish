@@ -5,6 +5,7 @@ import { makeDir, noLinks, safePath, writePrivateAtomic } from './paths.js';
 import { FishError } from './types.js';
 
 export type ApiProvider='deepseek'|'opencode_go';
+export type VisionMode='codex'|'native';
 export type ConnectionPreset={id:string;name:string;provider:ApiProvider;model:string;maxOutputTokens:number;keySlot:string;disableThinking?:boolean};
 export const providerIds=['deepseek','opencode_go'] as const;
 export function isProvider(value:unknown):value is ApiProvider {
@@ -24,6 +25,7 @@ export interface Config {
   dailyCny: number; groupDailyCny: number; maxOutputTokens: number;
   provider:ApiProvider; usdToCny:number; connectionPresets?:ConnectionPreset[]; activePresetId?:string; keySlot?:string;
   disableThinking?:boolean;
+  visionMode:VisionMode;
   search: boolean; searchCount: number; searchTimeoutMs: number;
   groupChatSearch:boolean; curiosityPublicSearch:boolean; curiosityAutoSummary:boolean;
   codex: boolean; codexTimeoutMs: number;
@@ -37,6 +39,7 @@ export const defaults: Config = {
   quietHours: [0, 7], interests: ['AI', '编程', '游戏'], bufferMs: 1200, historyHours: 24,
   dailyCny: 5, groupDailyCny: 0, maxOutputTokens: 256,
   provider:'deepseek',usdToCny:7.2,connectionPresets:[],activePresetId:undefined,keySlot:undefined,disableThinking:true,
+  visionMode:'codex',
   search: false, searchCount: 3, searchTimeoutMs: 10000,
   groupChatSearch:true, curiosityPublicSearch:true, curiosityAutoSummary:true,
   codex: false, codexTimeoutMs: 300000,
@@ -49,6 +52,7 @@ export function validateConfig(input: Record<string, unknown>): Config {
     codexDaily:_oldCodexCount,codexDailyMs:_oldCodexTime,userDailyRequests:_oldRequestLimit,...current}=input;
   input=current;
   const c = { ...defaults, ...input } as Config;
+  if(!['codex','native'].includes(c.visionMode))throw new FishError('INVALID_CONFIG');
   for (const [k, v] of Object.entries(input)) {
     const optional=k==='activePresetId'||k==='keySlot';
     if (!Object.hasOwn(defaults,k) || (optional?v!==undefined&&typeof v!=='string':typeof v !== typeof defaults[k as keyof Config])) {

@@ -23,6 +23,7 @@ import { QzonePublisher } from './qq/qzone-publish.js';
 import { DailyNews,newsSettings,newsStatus } from './qq/daily-news.js';
 import { SearchService,DeepSeekSearchProvider } from './search/provider.js';
 import { deepseekCredential } from './config.js';
+import {syncMemoryFromMessages} from './memory/journal.js';
 
 process.env.TZ=PROJECT_TIMEZONE;
 const root=projectRoot();prepare(root);loadSecrets(root);
@@ -108,8 +109,9 @@ async function main():Promise<void>{
     const server=adminServer(app,stop);
     server.listen(app.cfg().port,'127.0.0.1');await once(server,'listening');
     app.tasks.recover();
+    syncMemoryFromMessages(app.store);
     app.store.prune(app.cfg().historyHours,app.cfg().windowSize);
-    const prune=setInterval(()=>app.store.prune(app.cfg().historyHours,app.cfg().windowSize),60000);prune.unref();
+    const prune=setInterval(()=>{syncMemoryFromMessages(app.store);app.store.prune(app.cfg().historyHours,app.cfg().windowSize);},60000);prune.unref();
     if('start' in app.transport)(app.transport as any).start();
     app.exploration.start();
     app.activityChains?.start();

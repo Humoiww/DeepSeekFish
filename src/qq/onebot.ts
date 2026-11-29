@@ -360,10 +360,10 @@ export class OneBotTransport implements Transport {
     this.store.audit('qq-image-upload',message.group,JSON.stringify({imageId,originalBytes:original.length,uploadBytes:bytes.length}));
     await this.sendImage(message,bytes);
   }
-  async meme(message:Message,original:Buffer):Promise<void>{
+  async meme(message:Message,original:Buffer):Promise<{messageId:string}>{
     if(!this.allowed(message.group))throw new FishError('ONEBOT_GROUP_NOT_ALLOWED');
     if(original.length>10485760)throw new FishError('QQ_MEDIA_TOO_LARGE');imageMime(original);
-    await this.sendImage(message,original,true);
+    return {messageId:await this.sendImage(message,original,true)};
   }
   async image(message:Message,original:Buffer):Promise<{messageId:string}>{
     if(!this.allowed(message.group))throw new FishError('ONEBOT_GROUP_NOT_ALLOWED');

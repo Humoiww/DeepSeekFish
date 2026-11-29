@@ -5,6 +5,9 @@ import { createServer } from 'node:http';
 import { spawn,type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import {Pipe} from './cdp.js';
+import {BilibiliLogin} from './bilibili-login.js';
+import {BilibiliMcpTools} from './bilibili-tools.js';
+import {bilibiliImageId,bilibiliRequestId} from '../bilibili/tools.js';
 import {TiebaSessionManager} from '../tieba/session.js';
 import {TiebaBrowser} from './tieba-browser.js';
 import {TiebaOperationQueue} from '../tieba/queue.js';
@@ -14,6 +17,9 @@ import {ProviderError} from '../diagnostics.js';
 import {stageTiebaImage,tiebaImageId,TIEBA_IMAGE_BYTES} from '../tieba/images.js';
 
 const base='/srv/deepseekfish/capture',browser=base+'/browser/chrome-headless-shell';
+const bilibili=new BilibiliLogin(base+'/state/bilibili-profile');
+const bilibiliData=base+'/state/bilibili-tools';
+const bilibiliMcp=new BilibiliMcpTools(bilibili,bilibiliData);
 const allowed=(raw:string)=>{try{const u=new URL(raw);return ['about:','data:','blob:'].includes(u.protocol)||u.protocol==='https:'&&(u.hostname==='aegis.cdn-go.cn'||['qq.com','qpic.cn','qlogo.cn','gtimg.cn','gtimg.com','idqqimg.com','tencent.com'].some(d=>u.hostname===d||u.hostname.endsWith('.'+d)));}catch{return false;}};
 async function capture(uin:string,cookie:string,postId?:string){
   const dir=fs.mkdtempSync(base+'/state/job-');let child:ChildProcess|undefined,timer:NodeJS.Timeout|undefined;
@@ -96,12 +102,74 @@ async function dispatchTieba(action:string,input:any):Promise<any>{
  throw new FishError('TIEBA_ACTION_DENIED');
 }
 operations.restore((payload,signal)=>tieba.withOperationSignal(signal,()=>dispatchTieba('publish',payload)));
-process.on('SIGTERM',()=>{operations.stop();server.close();void operations.drained().then(()=>tieba.close(true)).finally(()=>{operations.close();process.exit(0);});setTimeout(()=>{void tieba.close(true).finally(()=>process.exit(1));},45000).unref();});
+process.on('SIGTERM',()=>{
+  operations.stop();
+  server.close();
+  void Promise.allSettled([operations.drained().then(()=>tieba.close(true)),bilibili.close()])
+    .then(()=>{operations.close();process.exit(0);});
+  setTimeout(()=>{void tieba.close(true).finally(()=>process.exit(1));},45000).unref();
+});
 let busy=false;
 const server=createServer(async(req,res)=>{
   res.setHeader('Content-Type','application/json');res.setHeader('Cache-Control','no-store');
   const streaming=req.headers['x-fish-queue-wait']==='1';let heartbeat:NodeJS.Timeout|undefined;
   try{
+    if(req.method==='POST'&&req.url?.startsWith('/bilibili/')){
+      try{
+        if(req.url==='/bilibili/status')res.end(JSON.stringify(bilibili.status()));
+        else if(req.url==='/bilibili/start')res.end(JSON.stringify(await bilibili.start()));
+        else if(req.url==='/bilibili/check')res.end(JSON.stringify(await bilibili.check()));
+        else if(req.url==='/bilibili/publication')res.end(JSON.stringify(await bilibiliMcp.latestPublication()));
+        else if(req.url==='/bilibili/publication-input'){
+          let payload='';
+          for await(const chunk of req){
+            payload+=chunk;
+            if(payload.length>1024)throw new FishError('BILIBILI_REQUEST_INVALID');
+          }
+          res.end(JSON.stringify(await bilibiliMcp.publicationInput(req.headers['x-fish-bilibili-request-id'],JSON.parse(payload))));
+        }else if(req.url==='/bilibili/publication-frame'){
+          const bytes=await bilibiliMcp.publicationFrame(req.headers['x-fish-bilibili-request-id'],req.headers['x-fish-bilibili-evidence-stage']);
+          res.setHeader('Content-Type','image/jpeg');
+          res.end(bytes);
+        }
+        else if(req.url==='/bilibili/qr'){
+          const qr=await bilibili.qr();
+          res.setHeader('Content-Type','image/png');
+          res.end(qr);
+        }else if(req.url==='/bilibili/mcp'){
+          const chunks:Buffer[]=[];let length=0;
+          for await(const chunk of req){
+            length+=chunk.length;
+            if(length>16_384)throw new FishError('BILIBILI_REQUEST_INVALID');
+            chunks.push(chunk);
+          }
+          let message:unknown;
+          try{message=JSON.parse(Buffer.concat(chunks).toString('utf8'));}
+          catch{res.writeHead(400).end(JSON.stringify({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Parse error'}}));return;}
+          const key=req.headers['x-fish-bilibili-request-id'];
+          const reply=await bilibiliMcp.handle(message,typeof key==='string'?key:undefined);
+          if(reply)res.end(JSON.stringify(reply));else res.writeHead(202).end();
+        }else if(req.url==='/bilibili/stage-image'){
+          const requestId=req.headers['x-fish-bilibili-request-id'],imageId=req.headers['x-fish-bilibili-image-id'];
+          const size=Number(req.headers['content-length']);
+          if(!bilibiliRequestId(requestId)||!bilibiliImageId(imageId)||req.headers['content-type']!=='application/octet-stream'||
+            !Number.isSafeInteger(size)||size<12||size>TIEBA_IMAGE_BYTES)throw new FishError('BILIBILI_IMAGES_INVALID');
+          const chunks:Buffer[]=[];let length=0;
+          for await(const chunk of req){
+            length+=chunk.length;
+            if(length>size)throw new FishError('BILIBILI_IMAGES_INVALID');
+            chunks.push(chunk);
+          }
+          if(length!==size)throw new FishError('BILIBILI_IMAGES_INVALID');
+          fs.mkdirSync(bilibiliData,{recursive:true,mode:0o700});
+          res.end(JSON.stringify(stageTiebaImage(bilibiliData,requestId,imageId,Buffer.concat(chunks))));
+        }else res.writeHead(404).end('{}');
+      }catch(error){
+        const code=error instanceof FishError&&/^BILIBILI_[A-Z_]+$/.test(error.code)?error.code:'BILIBILI_CAPTURE_FAILED';
+        res.writeHead(502).end(JSON.stringify({error:code}));
+      }
+      return;
+    }
     if(req.method!=='POST'||req.url!=='/capture'&&!req.url?.startsWith('/tieba/')){res.writeHead(404);res.end('{}');return;}
     if(busy&&req.url==='/capture'){res.writeHead(429);res.end('{"error":"CAPTURE_BUSY"}');return;}
     if(req.url==='/tieba/stage-image'){

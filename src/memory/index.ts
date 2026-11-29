@@ -2,7 +2,7 @@ import {projectTime,PROJECT_TIMEZONE} from '../time.js';
 import {diagnosticSafe,ProviderError} from '../diagnostics.js';
 import {redact,type Store} from '../storage/db.js';
 import {FishError,type ModelTool} from '../types.js';
-import {memoryDay} from './journal.js';
+import {memoryDay,syncMemoryFromMessages} from './journal.js';
 import {conversationAllowed,type Config} from '../config.js';
 import {groupName} from './group-names.js';
 import {curiosityPublicText,ensureCuriositySchema} from '../exploration/state.js';
@@ -109,6 +109,7 @@ export class MemoryIndex {
  }
 
  search(owner:string,input:unknown){
+  syncMemoryFromMessages(this.store);
   const {query,kind,date,conversation}=argumentsObject(input,['query','kind','date','offset','conversation']);
   const offset=(input as {offset?:number}).offset??0;
   if(typeof query!=='string'||query.length>160||query.includes('\0')||!query.trim()||
@@ -178,6 +179,7 @@ export class MemoryIndex {
  }
 
  read(owner:string,input:unknown){
+  syncMemoryFromMessages(this.store);
   const {id,textOffset=0,kind,conversation}=argumentsObject(input,['id','textOffset','kind','conversation']);
   if(typeof id!=='string'||!identifier.test(id)||typeof textOffset!=='number'||!Number.isSafeInteger(textOffset)||textOffset<0||kind!==undefined&&(typeof kind!=='string'||!['chat','group','curiosity','activity','note'].includes(kind)))throw new FishError('INVALID_TOOL_ARGS');
   if(conversation!==undefined&&(typeof conversation!=='string'||conversation!=='private:'+owner&&!this.groups(owner).includes(conversation)))throw new FishError('CONVERSATION_NOT_ALLOWED');
@@ -189,6 +191,7 @@ export class MemoryIndex {
  }
 
  remember(owner:string,input:unknown,origin:string,now=Date.now()){
+  syncMemoryFromMessages(this.store);
   const {title,text,references=[]}=argumentsObject(input,['title','text','references']),name=noteText(title,80),body=noteText(text,1200);
   if(!Array.isArray(references)||references.length>4||references.some(id=>typeof id!=='string'||!identifier.test(id)))
    throw new ProviderError('INVALID_TOOL_ARGS',{field:'references',reason:'use_up_to_four_memory_record_ids'});

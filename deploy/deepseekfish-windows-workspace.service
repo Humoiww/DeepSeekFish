@@ -1,0 +1,34 @@
+[Unit]
+Description=DeepSeekFish Windows workspace bridge
+Requires=deepseekfish-windows-workspace.socket
+After=deepseekfish-windows-workspace.socket tailscaled.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=deepseekfish-windows-workspace
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/srv/deepseekfish/app
+EnvironmentFile=/etc/deepseekfish/windows-workspace/bridge.conf
+LoadCredential=worker-token:/etc/deepseekfish/windows-workspace/worker-token
+ExecStart=/srv/deepseekfish/app/runtime/tools/node/bin/node --max-old-space-size=96 /srv/deepseekfish/app/dist/src/windows-workspace/server.js
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+InaccessiblePaths=/srv/deepseekfish/app/runtime/data /srv/deepseekfish/app/runtime/codex-home /srv/deepseekfish/app/runtime/tieba-account /srv/deepseekfish/app/runtime/workspace /srv/deepseekfish/app/runtime/outputs /srv/deepseekfish/app/runtime/memory
+MemoryMax=192M
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target

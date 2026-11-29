@@ -31,7 +31,7 @@ async function setup(){
     const phase=JSON.parse(String(m[1].content)).phase,last=m.findLast(message=>message.role==='tool'),previous=last?.role==='tool'?JSON.parse(typeof last.content==='string'?last.content:(last.content[0] as any).text):undefined;
     const name=phase==='prepare'?(previous?.created?'draft_daily_post':'generate_image'):(previous?.images?'publish_qzone':'view_images');
     if(name==='publish_qzone'||name==='draft_daily_post')assertVoiceHint(options?.tools,name,'text',OUTBOUND_VOICE_HINT,{type:'string',maxLength:1200});
-    const args=name==='generate_image'?plan:name==='view_images'?{imageIds:['generated-'+imageId]}:{text:phase==='prepare'?'又是热闹的一天。':'深夜还笑出了声。',imageId:'generated-'+imageId};
+    const args=name==='generate_image'?{...plan,referenceIds:[]}:name==='view_images'?{imageIds:['generated-'+imageId]}:{text:phase==='prepare'?'又是热闹的一天。':'深夜还笑出了声。',imageId:'generated-'+imageId};
     return {text:'',tool_calls:[{id:'choice-'+calls,type:'function',function:{name,arguments:JSON.stringify(args)}}],usage:{input:100,output:100}};
   }};
   const images={async generate(m:any){keys.push(m.id);if(!f.store.db.prepare('SELECT 1 FROM qq_image_requests WHERE message_id=?').get(m.id)){generations++;f.store.db.prepare('INSERT INTO qq_image_requests VALUES (?,?,?,?,?)').run(m.group,m.id,'completed',imageId,'');}if(brokerFails){brokerFails=false;throw new FishError('QQ_IMAGE_BROKER_UNAVAILABLE');}return {imageId};}};
@@ -148,7 +148,7 @@ test('failed Codex login is a tool result: the model may download another origin
  const jpg=await sharp({create:{width:30,height:30,channels:3,background:'#69a'}}).jpeg().toBuffer();
  f.images.generate=async()=>{generationAttempts++;throw new FishError('CODEX_CHATGPT_PROJECT_LOGIN_REQUIRED');};
  f.model.complete=async(_g,_u,m)=>{
-  if(++n===1)return chosen('generate_image',plan);
+  if(++n===1)return chosen('generate_image',{...plan,referenceIds:[]});
   const result=m.findLast(message=>message.role==='tool')!;const data=JSON.parse(typeof result.content==='string'?result.content:(result.content[0] as any).text);
   if(n===2){assert.equal(data.error,'CODEX_CHATGPT_PROJECT_LOGIN_REQUIRED');return chosen('download_image',{url:'https://example.com/choice.jpg'});}
   if(n===3){downloaded=data.image.id;return chosen('publish_qzone',{text:'今天换这张。',imageId:downloaded});}
@@ -274,7 +274,7 @@ for(const state of ['completed','claimed'] as const)test(`daily retry retains a 
   return {imageId:state==='completed'?imageId:'',state,alreadyRequested:true};
  };
  f.model.complete=async(_g,_u,m)=>{
-  if(++n===1)return chosen('generate_image',plan);
+  if(++n===1)return chosen('generate_image',{...plan,referenceIds:[]});
   assert.equal(n,2);
   const result=JSON.parse(String(m.findLast(message=>message.role==='tool')?.content));
   if(state==='claimed')assert.equal(result.error,'DAILY_QZONE_IMAGE_UNCONFIRMED');else assert.equal(result.created,true);

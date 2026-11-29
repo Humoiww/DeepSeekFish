@@ -6,22 +6,24 @@ import {postPublic,type PublicPoster} from '../search/public-web.js';
 import {FishError,codeOf} from '../types.js';
 import {threadReplyTarget} from './replies.js';
 
-export const DEFAULT_PATROL_FORUMS=['大肥鱼','肥鱼避难所'] as const;
-const key='tieba:forum-patrol',delay=5*60*1000;
-type Cursor={initializedAt:number|null;forumId?:string;lastCheck:number|null;lastError:string|null;nextCheck:number;lease?:string;leaseUntil?:number;ignoreThrough?:number};
+export const DEFAULT_PATROL_FORUMS=['大肥鱼'] as const;
+const key='tieba:forum-patrol',legacyIntervalMs=5*60_000;
+type Cursor={initializedAt:number|null;forumId?:string;lastCheck:number|null;lastError:string|null;nextCheck:number;intervalMs?:number;lease?:string;leaseUntil?:number;ignoreThrough?:number};
 type PatrolMeta={activeForums:string[];forums:Record<string,Cursor>};
 type PendingThread={forum:string;thread_id:string;payload:string};
 export type TiebaPatrolOptions={poster?:PublicPoster;now?:()=>number;intervalMs?:number;forums?:readonly string[]};
 const meta=(store:Store):PatrolMeta=>JSON.parse(store.getMeta(key)??JSON.stringify({activeForums:DEFAULT_PATROL_FORUMS,forums:{}}));
 const fresh=():Cursor=>({initializedAt:null,lastCheck:null,lastError:null,nextCheck:0});
+const nextCheck=(cursor:Cursor|undefined,intervalMs:number)=>
+ cursor?.nextCheck ? cursor.nextCheck-(cursor.intervalMs??legacyIntervalMs)+intervalMs : 0;
 
 /** Status reads work even before a worker has created the patrol table. */
-export function tiebaPatrolStatus(store:Store){
+export function tiebaPatrolStatus(store:Store,intervalMs=legacyIntervalMs,activeForums:readonly string[]=DEFAULT_PATROL_FORUMS){
  const watch=meta(store),exists=!!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tieba_patrol_seen'").get();
- const forums=watch.activeForums.map(name=>{
+ const forums=activeForums.map(name=>{
   const c=watch.forums[name]??fresh();
   const pending=exists?Number(store.db.prepare('SELECT count(*) AS n FROM tieba_patrol_seen WHERE forum=? AND run_id IS NULL').get(name)?.n??0):0;
-  return {name,id:c.forumId??null,initializedAt:c.initializedAt,lastCheck:c.lastCheck,lastError:c.lastError,nextCheck:c.nextCheck,pending};
+  return {name,id:c.forumId??null,initializedAt:c.initializedAt,lastCheck:c.lastCheck,lastError:c.lastError,nextCheck:nextCheck(c,intervalMs),pending};
  });
  return {forums,pending:forums.reduce((n,f)=>n+f.pending,0),lastCheck:Math.max(0,...forums.map(f=>f.lastCheck??0))||null,
   lastError:forums.filter(f=>f.lastError).map(f=>f.name+'吧：'+f.lastError).join('；')||null};
@@ -32,19 +34,23 @@ export class TiebaPatrolWatch{
  private pending?:Promise<void>;
  private readonly now:()=>number;
  private readonly poster:PublicPoster;
- private readonly intervalMs:number;
+ private readonly intervalOverrideMs?:number;
  private readonly forums:readonly string[];
  constructor(private state:ExplorationState,private enabled:()=>boolean,options:TiebaPatrolOptions={}){
-  this.now=options.now??Date.now;this.poster=options.poster??postPublic;this.intervalMs=options.intervalMs??delay;
-  if(!Number.isFinite(this.intervalMs)||this.intervalMs<=0)throw new FishError('TIEBA_PATROL_INTERVAL_INVALID');
+  this.now=options.now??Date.now;this.poster=options.poster??postPublic;this.intervalOverrideMs=options.intervalMs;
+  if(this.intervalOverrideMs!==undefined&&(!Number.isFinite(this.intervalOverrideMs)||this.intervalOverrideMs<=0))throw new FishError('TIEBA_PATROL_INTERVAL_INVALID');
   this.forums=[...new Set(options.forums??DEFAULT_PATROL_FORUMS)];
   state.store.transaction(()=>{
    state.store.db.exec(`CREATE TABLE IF NOT EXISTS tieba_patrol_seen(forum TEXT NOT NULL,thread_id TEXT NOT NULL,title TEXT NOT NULL,first_seen INTEGER NOT NULL,run_id TEXT,payload TEXT NOT NULL,PRIMARY KEY(forum,thread_id));
     CREATE INDEX IF NOT EXISTS tieba_patrol_pending ON tieba_patrol_seen(run_id,first_seen);`);
-   const watch=meta(state.store);watch.activeForums=[...this.forums];state.store.setMeta(key,JSON.stringify(watch));
+   const watch=meta(state.store);
+   watch.activeForums=[...this.forums];
+   watch.forums=Object.fromEntries(Object.entries(watch.forums).filter(([name])=>this.forums.includes(name)));
+   state.store.setMeta(key,JSON.stringify(watch));
   });
  }
  private allowed(){const s=this.state.settings();return this.enabled()&&s.enabled&&s.tiebaPatrol;}
+ private intervalMs(){return this.intervalOverrideMs??this.state.settings().tiebaPatrolIntervalMinutes*60_000;}
  private selfIds(){
   const ids=new Set<string>();
   for(const feed of ['reply','mention']){
@@ -57,8 +63,8 @@ export class TiebaPatrolWatch{
   if(!this.allowed())return;
   if(!this.pending)this.wake();
   if(!allowRead||this.pending)return;
-  const watch=meta(this.state.store),now=this.now();
-  if(!this.forums.some(f=>(watch.forums[f]?.nextCheck??0)<=now&&(watch.forums[f]?.leaseUntil??0)<=now))return;
+  const watch=meta(this.state.store),now=this.now(),intervalMs=this.intervalMs();
+  if(!this.forums.some(f=>nextCheck(watch.forums[f],intervalMs)<=now&&(watch.forums[f]?.leaseUntil??0)<=now))return;
   // One batch scans every due forum, so a forum failure cannot starve another.
   this.pending=this.poll().catch(e=>this.state.store.audit('tieba-patrol-watch','',codeOf(e))).finally(()=>{this.pending=undefined;});
  }
@@ -73,9 +79,9 @@ export class TiebaPatrolWatch{
   const {store}=this.state,owner=this.state.settings().owner;this.state.assertOwner(owner);
   const lease=randomUUID(),started=this.now();
   const acquired=store.transaction(()=>{
-   const watch=meta(store),c=watch.forums[forum]??fresh();
-   if(!this.allowed()||c.nextCheck>started||(c.leaseUntil??0)>started)return false;
-   watch.forums[forum]={...c,lease,leaseUntil:started+60000,nextCheck:started+this.intervalMs};
+   const watch=meta(store),c=watch.forums[forum]??fresh(),intervalMs=this.intervalMs();
+   if(!this.allowed()||nextCheck(c,intervalMs)>started||(c.leaseUntil??0)>started)return false;
+   watch.forums[forum]={...c,lease,leaseUntil:started+60000,nextCheck:started+intervalMs,intervalMs};
    store.setMeta(key,JSON.stringify(watch));return true;
   });
   if(!acquired)return;
@@ -116,7 +122,8 @@ export class TiebaPatrolWatch{
    store.transaction(()=>{
     const watch=meta(store),c=watch.forums[forum];if(c?.lease!==lease)return;
     if(error)c.lastError=error;
-    c.nextCheck=this.now()+this.intervalMs;delete c.lease;delete c.leaseUntil;
+    c.intervalMs=this.intervalMs();
+    c.nextCheck=this.now()+c.intervalMs;delete c.lease;delete c.leaseUntil;
     store.setMeta(key,JSON.stringify(watch));
    });
   }
@@ -128,10 +135,12 @@ export class TiebaPatrolWatch{
    const watch=meta(store);if(this.forums.some(f=>(watch.forums[f]?.leaseUntil??0)>this.now()))return;
    this.state.recover();
    // Identity may have been cached only after the public scan completed.
-   const skip=store.db.prepare("UPDATE tieba_patrol_seen SET run_id='self' WHERE run_id IS NULL AND json_extract(payload,'$.author.id')=?");
-   for(const id of this.selfIds())skip.run(id);
+   const activeForums=this.forums.map(()=>'?').join(',');
+   const skip=store.db.prepare(`UPDATE tieba_patrol_seen SET run_id='self' WHERE run_id IS NULL
+    AND forum IN (${activeForums}) AND json_extract(payload,'$.author.id')=?`);
+   for(const id of this.selfIds())skip.run(...this.forums,id);
    const rows=store.db.prepare(`SELECT forum,thread_id,payload FROM tieba_patrol_seen WHERE run_id IS NULL
-    AND forum IN (${this.forums.map(()=>'?').join(',')}) ORDER BY first_seen,forum,thread_id LIMIT 10`).all(...this.forums) as PendingThread[];
+    AND forum IN (${activeForums}) ORDER BY first_seen,forum,thread_id LIMIT 10`).all(...this.forums) as PendingThread[];
    if(!rows.length)return;
    const notification={kind:'tieba_patrol',count:rows.length,threads:rows.map(r=>JSON.parse(r.payload)),
     reminder:'贴吧有新帖，感兴趣可以看看；也可以自由跳过，不必逐条回复或连续灌水。',

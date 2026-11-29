@@ -6,8 +6,7 @@ import { FishError } from '../types.js';
 import { imageMime } from '../memory/people.js';
 import { verifyPng } from './provider.js';
 import type { CharacterReference } from './character-reference.js';
-import { MAX_IMAGE_BYTES,MAX_REFERENCE_BYTES } from './limits.js';
-import {MAX_VISION_ORIGINAL_BYTES} from './limits.js';
+import {MAX_IMAGE_BYTES,MAX_IMAGE_REFERENCES,MAX_REFERENCE_BYTES,MAX_VISION_ORIGINAL_BYTES} from './limits.js';
 import {decodeMedia} from '../qq/media-decoder.js';
 
 export interface SelectedReference {id:string;label:string;path:string}
@@ -19,7 +18,7 @@ export function readReference(root:string,relative:string,maxBytes=MAX_IMAGE_BYT
   return {file,bytes,mime};
 }
 export function stageReferences(root:string,cwd:string,selected:SelectedReference[]):CharacterReference[]{
-  if(selected.length>3)throw new FishError('IMAGE_REFERENCE_LIMIT');
+  if(selected.length>MAX_IMAGE_REFERENCES)throw new FishError('IMAGE_REFERENCE_LIMIT');
   let budget=MAX_REFERENCE_BYTES;const staged:CharacterReference[]=[];
   try{for(const [i,item] of selected.entries()){
     const relative=path.relative(root,item.path).split(path.sep).join('/'),image=readReference(root,relative);

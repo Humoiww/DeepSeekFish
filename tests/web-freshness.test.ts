@@ -38,6 +38,20 @@ test('web tools describe free-first browsing and manual paid text-only fallback'
  assert.match(fetch,/付费/);assert.match(fetch,/最后兜底/);assert.match(fetch,/不能抓取图片/);
 });
 
+test('browse_page 遇到 B 站单视频 412 时保留错误并提供带 BV 号的工具入口',async()=>{
+ const bvid='BV18m1KzeEbi';
+ const reader=async()=>{throw new FishError('WEB_HTTP_412');};
+ const video=await browsePage('https://www.bilibili.com/video/'+bvid+'/?p=1',0,undefined,reader);
+ assert.equal(video.status,'unavailable');
+ assert.ok('notice' in video&&'unavailable' in video);
+ assert.ok(String(video.notice).includes("bilibili_discover(mode='video_info', bvid='"+bvid+"')"));
+ assert.ok(String(video.notice).includes("video_prepare(bvid='"+bvid+"')"));
+ assert.deepEqual(video.unavailable,[{url:'https://api.bilibili.com/x/web-interface/view?bvid='+bvid,error:'WEB_HTTP_412'}]);
+ const homepage=await browsePage('https://www.bilibili.com/',0,undefined,reader);
+ assert.ok('notice' in homepage);
+ assert.doesNotMatch(String(homepage.notice),/video_prepare|bilibili_discover/);
+});
+
 test('search timestamps survive caching; explicit refresh is charged once; index is not latest evidence',async()=>{
  const f=fixture({search:true,dailyCny:5,groupDailyCny:0});let searches=0,reads=0;
  const provider:SearchProvider={async search(){searches++;return [{title:'旧动态',url:'https://example.com/old',snippet:'旧文',date:'2026-04-29'}];},async fetch(url){reads++;return {url,title:'验证码',content:'',truncated:false,fetchedAt:'2026-11-01T00:00:00Z'};}};

@@ -8,7 +8,7 @@ import { makeDir } from '../src/paths.js';
 import { MockImageProvider } from '../src/image/provider.js';
 import { captureCodexImage,codexImageSmoke,publishCodexImage } from '../src/image/codex-smoke.js';
 import { executionFeatures } from '../src/codex/platform.js';
-import { CHARACTER_REFERENCE,BUNDLED_CHARACTER_REFERENCE,characterPrompt } from '../src/character.js';
+import { CHARACTER_REFERENCE,BUNDLED_CHARACTER_REFERENCE,characterPrompt,personaSettings,savePersona } from '../src/character.js';
 import { isCharacterPortrait,prepareCharacterPortrait,verifyCharacterReference,resolveCharacterReference } from '../src/image/character-reference.js';
 
 test('image smoke accepts a saved native completion with a fileId and checks inline PNG bytes',async()=>{
@@ -77,20 +77,28 @@ test('self portraits stage the fixed character PNG, ordinary images do not read 
     const cwd=makeDir(f.root,'runtime/workspace/portrait');
     assert.equal(isCharacterPortrait('生成一张你自己的图'),true);assert.equal(isCharacterPortrait('鲸酱喝茶的立绘'),true);
     assert.equal(isCharacterPortrait('画一只猫'),false);
+    assert.equal(isCharacterPortrait('画大肥鱼吧的公告栏'),false);
+    assert.equal(isCharacterPortrait('画一张肥鱼本人'),true);
     assert.deepEqual(prepareCharacterPortrait(f.root,cwd,'画一只猫'),{prompt:'画一只猫'});
     assert.throws(()=>prepareCharacterPortrait(f.root,cwd,'生成你的自画像'),/CHARACTER_REFERENCE_MISSING/);
     const dir=makeDir(f.root,'runtime/character');await new MockImageProvider().generate('fixture only',dir);
     fs.renameSync(path.join(dir,'mock.png'),path.join(f.root,CHARACTER_REFERENCE));
     const prepared=prepareCharacterPortrait(f.root,cwd,'生成一张你自己的图');
-    assert.ok(prepared.reference?.path.startsWith(cwd+path.sep));assert.match(prepared.prompt,/鲸鳍耳/);assert.match(prepared.prompt,/referenced_image_paths/);
+    assert.ok(prepared.reference?.path.startsWith(cwd+path.sep));assert.match(prepared.prompt,/鲸鳍耳/);assert.match(prepared.prompt,/深蓝连帽卫衣/);assert.match(prepared.prompt,/referenced_image_paths/);
     verifyCharacterReference([{inputImages:[prepared.reference!]}],prepared.reference!);
     assert.throws(()=>verifyCharacterReference([{}],prepared.reference!),/CHARACTER_REFERENCE_NOT_USED/);
     assert.throws(()=>verifyCharacterReference([{inputImages:[{...prepared.reference!,sha256:'wrong'}]}],prepared.reference!),/CHARACTER_REFERENCE_NOT_USED/);
+    savePersona(f.root,{...personaSettings(f.root),codexImageGuidance:'自定义鲸酱身份参考'});
+    const customized=prepareCharacterPortrait(f.root,makeDir(f.root,'runtime/workspace/custom-portrait'),'生成你的自画像');
+    assert.match(customized.prompt,/自定义鲸酱身份参考/);
+    assert.match(customized.prompt,/referenced_image_paths/);
+    assert.equal(customized.reference?.sha256,prepared.reference?.sha256);
   }finally{f.cleanup();}
 });
 test('shared character prompt preserves the current appearance and reference guidance',()=>{
   const prompt=characterPrompt();
-  for(const part of ['鲸酱','Q版','鲸鳍耳','女仆裙','鲸尾','设定图','不能声称已经生成'])assert.ok(prompt.includes(part));
+  for(const part of ['鲸酱','Q 版','鲸鳍耳','连帽卫衣','鳞片发夹','包边','鲸尾','设定图','不能声称已经生成'])assert.ok(prompt.includes(part),part);
+  assert.doesNotMatch(prompt,/女仆裙|发箍|围裙|蓝宝石领结/);
 });
 test('bundled original reference works and is staged without private runtime data',()=>{
   const f=fixture();try{

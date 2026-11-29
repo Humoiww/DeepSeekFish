@@ -17,7 +17,7 @@ import {MockSearchProvider,SearchService} from '../src/search/provider.js';
 import {Tasks} from '../src/codex/tasks.js';
 import {MockTaskRunner} from '../src/codex/runner.js';
 import {ExplorationState} from '../src/exploration/state.js';
-import {ExplorationWorker} from '../src/exploration/worker.js';
+import {ExplorationWorker,explorationCorpusQuery} from '../src/exploration/worker.js';
 import {TurnContext} from '../src/agent/context.js';
 import {QQMedia} from '../src/qq/media.js';
 import {QQImageLibrary} from '../src/qq/image-library.js';
@@ -268,6 +268,7 @@ test('legacy cards and likes survive repeated idempotent feedback-column migrati
   const c=new Corpus(f.store);new Corpus(f.store);const card=c.list({id:'legacy'}).items[0];
   assert.equal(card.use_count,7);assert.equal(card.version,3);assert.equal(card.positive_count,0);assert.equal(card.negative_count,0);assert.equal(card.label,'鲸鱼观察');assert.equal(c.likes({}).total,1);
   const columns=f.store.db.prepare('PRAGMA table_info(corpus_cards)').all();assert.equal(columns.filter(c=>c.name==='positive_count').length,1);assert.equal(columns.filter(c=>c.name==='negative_count').length,1);
+  assert.equal(card.exposure_count,0);assert.equal(columns.filter(c=>c.name==='exposure_count').length,1);
  }finally{f.cleanup();}
 });
 
@@ -478,5 +479,207 @@ test('QQ and exploration publications count Tieba expressions while owner messag
   assert.equal(f.store.db.prepare('SELECT context_key FROM corpus_deliveries WHERE card_id=?').get(privateCard.id)?.context_key,'qq:'+qq.conversation);
   assert.ok(f.store.db.prepare('SELECT context_key FROM corpus_deliveries WHERE card_id=?').all(publicCard.id).every(row=>row.context_key==='tieba:tieba'));
   await tools.execute('send_message',{text},'owner-message-again');assert.equal(count(privateCard.id),1);assert.equal(transport.sent.length,1);
+ }finally{await worker.stop();f.cleanup();}
+});
+
+test('generic vocabulary and meaning-only overlap stay silent even for established cards',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),card=c.save({...entry,label:'月亮邮差',cues:'月光',applies_to:'夜游',meaning:'鲸鱼 海边 星河 远航，都是这句话解释里偶然出现的词。'},{human:true});
+  f.store.db.prepare('UPDATE corpus_cards SET positive_count=30,use_count=40 WHERE id=?').run(card.id);
+  assert.equal(c.search(group,'鲸鱼 海边 星河 远航').cards.length,0);
+  assert.equal(c.reference(group,'鲸鱼 海边 星河 远航'),'');
+  const generic='图片 视频 链接 消息 聊天 说话 发帖 回帖 评论 帖子 话题 表达 说法 语境 场景 模型 工具 系统 接口 代码 测试 日志 功能 报错 开发 部署 AI bot token json url http https QQ';
+  assert.deepEqual(corpusWords(generic),[]);assert.equal(c.reference(group,generic),'');
+  const result=c.runTool('search_corpus',{query:'鲸鱼 海边 星河 远航'},group) as any;
+  assert.deepEqual(result.cards,[]);assert.equal(result.reference,'');assert.match(result.note,/没有合适的语料卡.*自然回答即可/);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM corpus_usages').get()?.n,0);
+ }finally{f.cleanup();}
+});
+
+test('label, cue and applicability weights qualify candidates before quality ranking',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),base={kind:'phrase',meaning:'轻松招呼',cues:'',applies_to:''};
+  const exact=c.save({...base,label:'鲸鱼'},{human:true});
+  const cues=c.save({...base,label:'月亮邮差',cues:'鲸鱼 海边'},{human:true});
+  c.save({...base,label:'鲸鱼观察'},{human:true});
+  const weak=c.save({...base,label:'星河信使',cues:'鲸鱼'},{human:true});
+  const applies=c.save({...base,label:'月光来客',applies_to:'鲸鱼 海边'},{human:true});
+  assert.deepEqual(c.search(group,'鲸鱼 海边').cards.map(card=>card.id),[exact.id,cues.id]);
+  const ids=c.search(group,'鲸鱼 海边').cards.map(card=>card.id);assert.ok(!ids.includes(weak.id));assert.ok(!ids.includes(applies.id));
+ }finally{f.cleanup();}
+});
+
+test('automatic references prefer one complete card with full boundaries and examples over a weaker second match',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),full={...entry,
+   meaning:'用轻松的语气邀请大家停下来看看海边的鲸鱼。',applies_to:'已经在聊海边见闻、气氛放松且对方愿意闲聊时。',
+   avoid_in:'悼念、求助、认真讲述受伤经历或争执升级时不要使用，也不要借机调侃陌生人。',
+   example_good:'海边又来了只鲸鱼，先悄悄留一点安静给它吧。',example_bad:'对方正在认真求助，却突然抛出毫无关联的鲸鱼笑话。'};
+  const first=c.save(full,{human:true}),second=c.save({...entry,label:'鲸鱼回声',cues:'',applies_to:'',meaning:'轻松招呼别人。'},{human:true});
+  const hint=c.reference(group,'鲸鱼观察');
+  assert.ok(hint.length<=c.settings().maxHintChars);
+  for(const field of ['meaning','applies_to','avoid_in','example_good','example_bad'] as const)assert.ok(hint.includes(full[field]),field);
+  assert.match(hint,/仅作可选表达参考；语境高度贴合时可自然化用/);assert.match(hint,/不玩梗比硬塞好/);
+  assert.ok(!hint.includes('鲸鱼回声'));
+  assert.equal(c.list({id:first.id}).items[0].exposure_count,1);assert.equal(c.list({id:second.id}).items[0].exposure_count,0);
+ }finally{f.cleanup();}
+});
+
+test('a second automatic card needs two strong matches, sufficient space and a non-habit second card',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),a=c.save(entry,{human:true}),b=c.save({...entry,label:'海边冒泡'},{human:true});
+  f.store.db.prepare('UPDATE corpus_cards SET positive_count=2 WHERE id=?').run(a.id);
+  const query='鲸鱼观察 海边冒泡';
+  c.configure({maxHintChars:419});let hint=c.reference({...group,contextId:'small'},query);
+  assert.ok(hint.includes('鲸鱼观察'));assert.ok(!hint.includes('海边冒泡'));
+  c.configure({maxHintChars:420});hint=c.reference({...group,contextId:'double'},query);
+  assert.ok(hint.includes('鲸鱼观察'));assert.ok(hint.includes('海边冒泡'));assert.ok(hint.length<=420);
+  assert.equal(c.list({id:a.id}).items[0].exposure_count,2);assert.equal(c.list({id:b.id}).items[0].exposure_count,1);
+  c.update({id:b.id,version:1,kind:'habit'});hint=c.reference({...group,contextId:'habit'},query);
+  assert.ok(hint.includes('鲸鱼观察'));assert.ok(!hint.includes('海边冒泡'));
+ }finally{f.cleanup();}
+});
+
+test('render budgets retain all sections and never split space between two incomplete cards',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),large={...entry,meaning:'鲸鱼是海里的温柔朋友。'.repeat(20),applies_to:'海边轻松闲聊。'.repeat(10),
+   avoid_in:'认真求助时不要使用。'.repeat(10),example_good:'给海里的朋友留点安静。'.repeat(10),example_bad:'严肃讨论时突然插入无关笑话。'.repeat(10)};
+  const a=c.save(large,{human:true}),b=c.save({...entry,label:'月光来客'},{human:true});
+  f.store.db.prepare('UPDATE corpus_cards SET positive_count=2 WHERE id=?').run(a.id);
+  for(const maxHintChars of [160,240,419,420,1200]){
+   c.configure({maxHintChars});const hint=c.reference({...group,contextId:'budget-'+maxHintChars},'鲸鱼观察 月光来客');
+   assert.ok(hint.length<=maxHintChars);for(const marker of ['适用','避用','正例','反例'])assert.ok(hint.includes(marker));
+   if(maxHintChars<=420)assert.ok(!hint.includes('月光来客'));
+   if(maxHintChars===1200)for(const field of ['meaning','applies_to','avoid_in','example_good','example_bad'] as const)assert.ok(hint.includes(large[field]));
+  }
+  assert.equal(c.list({id:a.id}).items[0].exposure_count,5);assert.equal(c.list({id:b.id}).items[0].exposure_count,1);
+ }finally{f.cleanup();}
+});
+
+test('hint exposures and actual deliveries count separately and deduplicate within a context',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),card=c.save(entry,{context:group}),row=()=>c.list({id:card.id}).items[0];
+  c.search(group,'鲸鱼观察');assert.equal(row().exposure_count,0);
+  c.reference(group,'鲸鱼观察');c.reference(group,'鲸鱼观察');
+  assert.equal(row().exposure_count,1);assert.equal(row().use_count,0);
+  c.recordUse(group,'鲸鱼观察，留一点安静。','sent-1');c.recordUse(group,'鲸鱼观察，留一点安静。','same-turn');
+  assert.equal(row().exposure_count,1);assert.equal(row().use_count,1);
+  c.recordUse({...group,contextId:'unprompted'},'鲸鱼观察一下。','sent-2');
+  assert.equal(row().exposure_count,1);assert.equal(row().use_count,2);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM corpus_usages WHERE card_id=?').get(card.id)?.n,2);
+ }finally{f.cleanup();}
+});
+
+test('repeated exposure without actual use lowers rank while positive use and negative feedback affect quality',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),old=c.save({...entry,label:'鲸鱼观察（旧词）'},{human:true});
+  for(let i=0;i<5;i++)c.reference({...group,contextId:'exposure-'+i},'鲸鱼观察');
+  const fresh=c.save({...entry,label:'鲸鱼观察（新词）'},{human:true});
+  assert.equal(c.list({id:old.id}).items[0].exposure_count,5);assert.equal(c.list({id:old.id}).items[0].use_count,0);
+  assert.equal(c.search(group,'鲸鱼观察').cards[0].id,fresh.id);
+  f.store.db.prepare('UPDATE corpus_cards SET use_count=3,positive_count=3 WHERE id=?').run(old.id);
+  assert.equal(c.search(group,'鲸鱼观察').cards[0].id,old.id);
+  f.store.db.prepare('UPDATE corpus_cards SET negative_count=4 WHERE id=?').run(old.id);
+  assert.equal(c.search(group,'鲸鱼观察').cards[0].id,fresh.id);
+ }finally{f.cleanup();}
+});
+
+test('short expressions keep the first slot when competing with habits and long reflective labels',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),short=c.save({...entry,kind:'meme'},{human:true});
+  c.save({...entry,kind:'habit',label:'鲸鱼观察（把安静留给每一位路过的朋友）'},{human:true});
+  c.save({...entry,label:'鲸鱼观察（遇到鲸鱼的时候认真停下来欣赏海边）'},{human:true});
+  assert.equal(c.search(group,'鲸鱼观察').cards[0].id,short.id);
+  c.configure({maxHintChars:300});const hint=c.reference(group,'鲸鱼观察');
+  assert.ok(hint.includes('鲸鱼观察：'));assert.ok(!hint.includes('把安静留给'));assert.ok(!hint.includes('认真停下来'));
+ }finally{f.cleanup();}
+});
+
+test('naturalized core labels count real use and promote praised trials without matching short fragments',()=>{
+ const f=fixture();
+ try{
+  const c=new Corpus(f.store),fish=c.save({...entry,label:'鱼来鱼来（召唤鱼友冒泡）',example_good:''},{context:group});
+  assert.equal(c.search(group,'鱼来鱼来').cards[0].id,fish.id);
+  c.recordUse(group,'鱼来鱼来，一起冒个泡。','core-first');
+  c.observeFeedback({...group,contextId:'praise'},'这个梗用得好',false,'core-praise');
+  c.recordUse({...group,contextId:'second'},'鱼来鱼来，今天很热闹。','core-second');
+  const row=c.list({id:fish.id}).items[0];assert.equal(row.use_count,2);assert.equal(row.exposure_count,0);assert.equal(row.status,'active');
+  for(const [index,label,output] of [[1,'哈基米=Gemini','哈基米，接住这个。'],[2,'海边冒泡/轻松招呼','海边冒泡，来看看朋友。'],[3,'周末摸鱼：自在休息','周末摸鱼，今天放松一点。']] as const){
+   const card=c.save({...entry,label,example_good:''},{context:group});
+   const ctx={...group,contextId:'core-'+index};c.recordUse(ctx,output,'core-sent-'+index);c.recordUse(ctx,output,'duplicate');
+   assert.equal(c.list({id:card.id}).items[0].use_count,1);
+  }
+  const tiny=c.save({...entry,label:'鱼友（打招呼）',example_good:''},{context:group});
+  c.recordUse({...group,contextId:'short-fragment'},'鱼友们在闲聊。','short-fragment');assert.equal(c.list({id:tiny.id}).items[0].use_count,0);
+ }finally{f.cleanup();}
+});
+
+test('notification corpus queries contain natural text without routing keys, links or reply hints',()=>{
+ const notification={threadTitle:'海边散步',replies:[{title:'鲸鱼观察',text:'来看看月光 https://example.com/量子泡泡',
+  replyHint:'路由暗号',replyTarget:'https://tieba.baidu.com/p/42',author:{name:'名字不是正文'}}],
+  summary:'朋友来招手',data:{content:[{preview:'今晚天气不错'}]},url:'https://example.com/不该匹配',accountId:owner};
+ const query=explorationCorpusQuery(notification);
+ for(const value of ['海边散步','鲸鱼观察','来看看月光','朋友来招手','今晚天气不错'])assert.ok(query.includes(value));
+ for(const value of ['threadTitle','replyHint','replyTarget','http','量子泡泡','路由暗号','名字不是正文','不该匹配',owner])assert.ok(!query.includes(value),value);
+ assert.equal(explorationCorpusQuery({replyHint:'量子泡泡',url:'https://example.com/鲸鱼观察'}),'');
+ assert.ok(explorationCorpusQuery({text:'鲸鱼观察'.repeat(3000)}).length<=8000);
+});
+
+test('exploration matches only notification prose while retaining the final persona and offline native tools',async()=>{
+ const f=fixture({qqTransport:'onebot',privateUsers:[owner],admins:[owner],search:false}),c=new Corpus(f.store),state=new ExplorationState(f.store,f.cfg),inputs:ChatMessage[][]=[];
+ const routing=c.save({...entry,label:'量子泡泡',cues:'量子',meaning:'轻松招呼。',scope:'tieba'},{human:true});
+ const natural=c.save({...entry,scope:'tieba'},{human:true});
+ const provider:Model={kind:'corpus-notification',async complete(messages){inputs.push(structuredClone(messages));return {text:'',usage:{input:20,output:8},
+  tool_calls:[{id:'finish-'+inputs.length,type:'function',function:{name:'finish_exploration',arguments:'{}'}}]};}};
+ const worker=new ExplorationWorker(state,new BudgetedModel(provider,f.ledger,f.cfg),{root:f.root,cfg:f.cfg,ledger:f.ledger,transport:new MockTransport(),
+  tieba:new TiebaAccountClient(async()=>({state:'unconfigured'})),tasks:new Tasks(f.root,f.store,f.ledger,f.cfg,new MockTaskRunner()),
+  media:new QQMedia(f.root,f.store),library:new QQImageLibrary(f.root,f.store),search:new SearchService(new MockSearchProvider(),f.ledger,f.cfg)});
+ try{
+  state.save({enabled:true,probability:0});
+  const enqueue=(text:string)=>state.enqueue('tieba_mention',JSON.stringify({mentions:[{threadTitle:'散步见闻',text,replyHint:'量子泡泡',url:'https://example.com/量子泡泡'}]}));
+  const first=enqueue('今天阳光真好');await worker.tick();await worker.idle();
+  assert.equal(state.get(first.run.id).state,'completed');assert.equal(inputs.length,1);
+  assert.ok(!inputs[0].some(m=>m.role==='system'&&String(m.content).includes('只读语料参考')));
+  assert.equal(c.list({id:routing.id}).items[0].exposure_count,0);assert.equal(c.list({id:natural.id}).items[0].exposure_count,0);
+  const second=enqueue('鲸鱼观察，看看海边的鲸鱼');await worker.tick();await worker.idle();
+  assert.equal(state.get(second.run.id).state,'completed');assert.equal(inputs.length,2);
+  assert.ok(inputs[1].some(m=>m.role==='system'&&String(m.content).includes('只读语料参考')));
+  assert.equal(c.list({id:natural.id}).items[0].exposure_count,1);assert.equal(c.list({id:routing.id}).items[0].exposure_count,0);
+  personaLast(f.root,inputs);
+ }finally{await worker.stop();f.cleanup();}
+});
+
+test('automatic extraction skips long, debug and invalid cards without losing valid cards or restricting manual saves',async()=>{
+ const f=fixture({qqTransport:'onebot',privateUsers:[owner]}),inputs:ChatMessage[][]=[];let now=1800000000000;
+ const c=new Corpus(f.store,()=>[owner],()=>now);
+ const longLabel='每次聊天时都要先认真想想自己到底想要表达哪一种复杂情绪';
+ const batches=[[
+  {...entry,kind:'meme',label:longLabel},{...entry,kind:'meme',label:'系统接口上传失败'},{...entry,kind:'meme',label:'鲸鱼冒泡'},
+ ],[null,{...entry,kind:'meme',label:'随便用用',cues:'图片 视频 模型 工具'},{...entry,label:'海边招手'}]];
+ const provider:Model={kind:'corpus-quality',async complete(messages){inputs.push(structuredClone(messages));return {text:'',usage:{input:30,output:10},
+  tool_calls:[{id:'extract-'+inputs.length,type:'function',function:{name:'extract_corpus_cards',arguments:JSON.stringify({cards:batches[inputs.length-1]})}}]};}};
+ c.configure({extractQQ:false});const worker=new CorpusExtractWorker(f.root,f.store,f.cfg,new BudgetedModel(provider,f.ledger,f.cfg),{now:()=>now});
+ try{
+  c.observePublic('web',{title:'海边见闻',text:'大家用鲸鱼冒泡表示上线问好。'});
+  const first=c.requestExtraction({source:'public'});await worker.tick();
+  let receipt=f.store.db.prepare('SELECT state,result FROM corpus_extract_requests WHERE id=?').get(first.id)!;
+  assert.equal(receipt.state,'completed');assert.equal(JSON.parse(String(receipt.result)).saved.length,1);assert.equal(JSON.parse(String(receipt.result)).skipped,2);
+  assert.deepEqual(c.list({}).items.map(card=>card.label),['鲸鱼冒泡']);
+  now+=1000;c.observePublic('web',{title:'另一段见闻',text:'大家用海边招手表示邀请朋友过来。'});
+  const second=c.requestExtraction({source:'public'});await worker.tick();
+  receipt=f.store.db.prepare('SELECT state,result FROM corpus_extract_requests WHERE id=?').get(second.id)!;
+  assert.equal(receipt.state,'completed');assert.equal(JSON.parse(String(receipt.result)).saved.length,1);assert.equal(JSON.parse(String(receipt.result)).skipped,2);
+  assert.equal(c.list({}).total,2);assert.equal(inputs.length,2);personaLast(f.root,inputs);
+  assert.match(String(inputs[0][0].content),/建议 2–16 字/);assert.match(String(inputs[0][0].content),/明确的避用边界 avoid_in/);
+  assert.equal(c.save({...entry,kind:'meme',label:longLabel},{human:true}).status,'active');
+  assert.equal((c.runTool('save_corpus_card',{...entry,kind:'meme',label:longLabel},group) as any).status,'trial');
  }finally{await worker.stop();f.cleanup();}
 });

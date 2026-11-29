@@ -1,5 +1,6 @@
 import type {Store} from '../storage/db.js';
 import type {TiebaReply} from './replies.js';
+import type {TiebaMention} from './mentions.js';
 
 export type TiebaReplyKind='reply'|'mention';
 type Watch={account?:string;since?:number;lastCheck?:number|null;lastError?:string|null};
@@ -82,6 +83,26 @@ export function annotateTiebaReplies<T extends {account?:{id:string}|null;replie
   }
   return {...page,replies,newCount,redDotCleared:!!account,badgeNote:account?
    `本页有 ${newCount} 条新回复；本页回复已标为看过，对应小红点已清除。`:'未提供贴吧账号，无法确认新旧或清除未读记录。'};
+ };
+ return store.db.isTransaction?write():store.transaction(write);
+}
+
+export function annotateTiebaMentions<T extends {account?:{id:string}|null;mentions:TiebaMention[]}>(store:Store,page:T,now=Date.now()):Omit<T,'mentions'>&{
+ mentions:Array<TiebaMention&{isNew:boolean}>;newCount:number;redDotCleared:boolean;badgeNote:string;
+}{
+ ensureTiebaReplyBadge(store);
+ const write=()=>{
+  const account=page.account?.id;
+  const mentions=page.mentions.map(mention=>({...mention,isNew:!!account&&mention.author.id!==account&&!isTiebaReplySeen(store,account,mention,'mention')}));
+  const newCount=new Set(mentions.filter(mention=>mention.isNew).map(mention=>mention.id)).size;
+  if(account){
+   markTiebaRepliesSeen(store,account,mentions.map(mention=>mention.id),'mention',now);
+   const meta:BadgeMeta=JSON.parse(store.getMeta(metaKey(account))??'{}');
+   store.setMeta(metaKey(account),JSON.stringify({...meta,checkedAt:now}));
+   store.setMeta('tieba:reply-badge-account',account);
+  }
+  return {...page,mentions,newCount,redDotCleared:!!account,badgeNote:account?
+   `本页有 ${newCount} 条新 @ 通知；本页 @ 通知已标为看过，对应小红点已清除；未查看的通知保留未读。`:'未提供贴吧账号，无法确认新旧或清除未读记录。'};
  };
  return store.db.isTransaction?write():store.transaction(write);
 }

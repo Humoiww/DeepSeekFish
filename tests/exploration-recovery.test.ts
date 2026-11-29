@@ -20,6 +20,9 @@ import {explorationContinuation,explorationGuidance,explorationRestGuidance} fro
 import {updateKnowledge} from '../src/memory/knowledge.js';
 import {UnreadFeedback} from '../src/agent/tool-feedback.js';
 import type {PublicPoster} from '../src/search/public-web.js';
+import type {Store} from '../src/storage/db.js';
+import {BilibiliVideoService} from '../src/bilibili/video-service.js';
+import {BilibiliVideoStore,watchPack} from '../src/bilibili/video-store.js';
 
 const usage={input:12,output:3};
 
@@ -41,10 +44,11 @@ function tool(id:string,name:string,args:Record<string,unknown>={}):ModelResult{
  return {text:'',usage,finishReason:'tool_calls',tool_calls:[{id,type:'function',function:{name,arguments:JSON.stringify(args)}}]};
 }
 
-async function explore(responses:ModelResult[],setup:{before?:(state:ExplorationState,root:string)=>void;trigger?:string;instruction?:string;tieba?:TiebaAccountClient;patrolPoster?:PublicPoster}={}){
+async function explore(responses:ModelResult[],setup:{before?:(state:ExplorationState,root:string)=>void;trigger?:string;instruction?:string;tieba?:TiebaAccountClient;patrolPoster?:PublicPoster;video?:(store:Store)=>BilibiliVideoService}={}){
  const f=fixture({qqTransport:'onebot',privateUsers:['12345'],search:true});
  seedVoiceExamples(f.root);
  const state=new ExplorationState(f.store,f.cfg),transport=new MockTransport();
+ const video=setup.video?.(f.store);
  const calls:{messages:ChatMessage[];options:CompletionOptions}[]=[],visited:string[]=[];
  const worker=new ExplorationWorker(state,{
   async complete(_group,_user,messages,options){
@@ -57,6 +61,10 @@ async function explore(responses:ModelResult[],setup:{before?:(state:Exploration
   tasks:new Tasks(f.root,f.store,f.ledger,f.cfg,new MockTaskRunner()),
   media:new QQMedia(f.root,f.store),library:new QQImageLibrary(f.root,f.store),
   search:new SearchService(new MockSearchProvider(),f.ledger,f.cfg),
+  ...(video?{bilibiliVideos:video,windowsWorkspace:{owner:()=>state.settings().owner,client:{
+   async submit(){assert.fail('Local playback should not contact Windows');},
+   async status(){assert.fail('Local playback should not contact Windows');},
+  }}}:{}),
   tieba:setup.tieba??new TiebaAccountClient(async action=>{
    assert.equal(action,'status');return {state:'unconfigured',profileSaved:false,identity:null};
   }),
@@ -81,6 +89,31 @@ async function explore(responses:ModelResult[],setup:{before?:(state:Exploration
    seen:f.store.db.prepare('SELECT account,id,kind FROM tieba_reply_seen ORDER BY id').all()};
  }finally{await worker.stop();f.cleanup();}
 }
+
+test('探索只在临近上限且刚看过视频时提示留断点，人格仍在最后',async()=>{
+ const bvid='BV18m1KzeEbi';
+ const browse=(n:number)=>tool('browse-'+n,'browse_page',{url:'https://example.com/video-test'});
+ const result=await explore([
+  tool('watch-early','video_watch_next',{bvid,mode:'line'}),
+  ...Array.from({length:11},(_,i)=>browse(i)),
+  tool('watch-late','video_watch_next',{bvid,mode:'line'}),
+  browse(11),
+  tool('finish','finish_exploration',{note:'下次继续看。'}),
+ ],{video(store){
+  const data=new BilibiliVideoStore(store);
+  const id='6f50ec2f-9004-416d-b978-eae27fcb1cbd',owner='12345';
+  data.addJob(id,owner,'video.prepare',{bvid,page:1},'fish');
+  const pack=watchPack({bvid,lines:[{startMs:0,endMs:2000,text:'开场'},
+   {startMs:2000,endMs:4000,text:'第二句'},{startMs:4000,endMs:6000,text:'下次看'}]},bvid,1);
+  data.savePack(pack,'a'.repeat(64),data.job(owner,id)!);
+  return new BilibiliVideoService(data);
+ }});
+ const notice=/先记个断点，调用 finish_exploration 收尾，下次接着追/;
+ assert.equal(result.run.state,'completed');
+ assert.doesNotMatch(String(result.calls[1].messages.at(-2)?.content),notice);
+ assert.match(String(result.calls[13].messages.at(-2)?.content),notice);
+ assert.doesNotMatch(String(result.calls[14].messages.at(-2)?.content),notice);
+});
 
 test('exploration keeps a stable prompt prefix through text-only recovery and preserves its final persona',async()=>{
  const result=await explore([
@@ -182,7 +215,7 @@ test('a manual exploration checks new inbox data, shows the red dot and clears i
   inboxReads++;return {account:{id:'90'},page:1,hasMore:false,replies:[item],mentions:[{...item,isThread:false,threadTitle:'测试'}]};
  });
  const result=await explore([tool('read','get_tieba_replies'),tool('rest','finish_exploration')],{
-  tieba:client,before(state){seedInbox(state,[],'reply',at);},
+  tieba:client,before(state){state.save({enabled:true});seedInbox(state,[],'reply',at);},
  });
  assert.equal(result.run.state,'completed');assert.equal(inboxReads,2,'one pre-check page and one model-selected lookup');
  const dynamic=JSON.parse(String(result.calls[0].messages[2].content));assert.equal(dynamic.tiebaRedDot.redDot,true);
@@ -201,6 +234,26 @@ test('no-red-dot exploration keeps reply tools available without prompting a rer
  assert.ok(recovery.options.tools?.some(t=>t.function.name==='get_tieba_replies'));
  assert.match(String(recovery.messages.at(-2)?.content),/无需重复查看旧回复/);
  assert.ok(!String(recovery.messages.at(-2)?.content).includes('小红点亮着，想看新回复'));
+});
+
+test('the exploration Tieba switch hides and blocks posting and replying while keeping reads available',async()=>{
+ const original=await explore([tool('rest','finish_exploration')]);
+ assert.ok(original.calls[0].options.tools?.some(t=>t.function.name==='publish_tieba'));
+ const result=await explore([
+  tool('thread','publish_tieba',{action:'thread',forumId:'101',title:'主题',content:'正文'}),
+  tool('reply','publish_tieba',{action:'reply',forumId:'101',target:'https://tieba.baidu.com/p/200',content:'回复'}),
+  tool('rest','finish_exploration'),
+ ],{before(state){state.save({allowTiebaPosts:false});}});
+ assert.equal(result.run.state,'completed');
+ for(const call of result.calls){
+  const names=call.options.tools?.map(t=>t.function.name)??[];
+  assert.ok(names.includes('browse_page')&&names.includes('get_tieba_replies')&&names.includes('check_tieba_publication'));
+  assert.ok(!names.some(name=>['publish_tieba','apply_tieba_moderator','get_tieba_sections'].includes(name)));
+  assert.match(String(call.messages.at(-2)?.content),/贴吧发帖功能维护中.*只可读帖/);
+  assert.doesNotMatch(String(call.messages.at(-2)?.content),/今天还没发/);
+ }
+ assert.deepEqual(result.steps.filter(step=>step.tool==='publish_tieba').map(step=>step.result.error),
+  ['TOOL_NOT_ALLOWED','TOOL_NOT_ALLOWED']);
 });
 
 test('patrol exploration treats previews as untrusted and can quietly finish with personality last',async()=>{
@@ -229,7 +282,7 @@ test('patrol exploration treats previews as untrusted and can quietly finish wit
  assert.ok(!result.steps.some(step=>step.tool==='publish_tieba'));
 });
 
-for(const withPoster of [false,true])test(`worker patrol ${withPoster?'seeds both forums with an injected poster':'stays offline in mock mode without a poster'} and respects disabled config`,async()=>{
+for(const withPoster of [false,true])test(`worker patrol ${withPoster?'seeds only 大肥鱼 with an injected poster':'stays offline in mock mode without a poster'} and respects disabled config`,async()=>{
  const f=fixture({qqTransport:'onebot',privateUsers:['12345'],search:true});let now=1800000000000,reads=0,modelCalls=0;
  const state=new ExplorationState(f.store,f.cfg,()=>now,()=>0.5);state.save({enabled:true,probability:0});
  const poster:PublicPoster=async(url,body)=>{
@@ -243,10 +296,10 @@ for(const withPoster of [false,true])test(`worker patrol ${withPoster?'seeds bot
   ()=>now,undefined,withPoster?{poster}:{});
  try{
   await worker.tick();await worker.stop();
-  assert.equal(reads,withPoster?2:0);assert.equal(modelCalls,0);assert.equal(state.status().active,null);
+  assert.equal(reads,withPoster?1:0);assert.equal(modelCalls,0);assert.equal(state.status().active,null);
   assert.ok(state.status().tiebaPatrol.forums.every(f=>f.initializedAt===(withPoster?now:null)));
   now+=300000;f.set({enabled:false});
   await assert.rejects(worker.tick(),/EXPLORATION_OWNER_NOT_ALLOWED/);await worker.stop();
-  assert.equal(reads,withPoster?2:0);assert.equal(modelCalls,0);
+  assert.equal(reads,withPoster?1:0);assert.equal(modelCalls,0);
  }finally{await worker.stop();f.cleanup();}
 });

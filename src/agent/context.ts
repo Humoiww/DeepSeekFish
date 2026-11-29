@@ -4,7 +4,10 @@ import {modelTimeJson,projectTime} from '../time.js';
 import { knowledgeTokens } from '../memory/knowledge.js';
 import {ProviderError} from '../diagnostics.js';
 import {tiebaTextPosts} from '../search/tieba.js';
-import { FishError,type ChatMessage,type ChatPart,type Message,type ModelTool } from '../types.js';
+import {imageTopic,safeImageText} from '../image/request-text.js';
+import {hasToolMarkup} from './tool-protocol.js';
+import {toolArgumentError,withToolErrorHints} from './tool-feedback.js';
+import type { ChatMessage,ChatPart,Message,ModelTool } from '../types.js';
 
 export const RECENT_MESSAGES=6;
 /** Keep this question intact; spend at most 1500 tokens on preceding dialogue. */
@@ -22,19 +25,57 @@ export function recentDialogue(history:Message[],batch:Message[]):Message[]{
   return [...selected,...batch].sort((a,b)=>a.at-b.at);
 }
 
+const drawingFollowUp=/上一|刚才|这张|原图|维持|保留|去掉|换掉|改成|重画|再画|微调|哪去|怎么没|呢[？?]?$|^[再把别只]|\b[GM]\d+\b/i;
+
+/** Take short, same-speaker excerpts from the existing dialogue window. */
+export function recentDrawingContext(dialogue:Message[],latest:Message):string|undefined{
+  if(!drawingFollowUp.test(latest.text)&&!latest.quotedMessageId)return;
+  const lines:string[]=[];
+  let drawing=false;
+  for(const m of [...dialogue].reverse()){
+    if(m.id===latest.id||m.group!==latest.group||m.id.startsWith('daily-news:')||hasToolMarkup(m.text))continue;
+    const assistant=m.user==='DeepSeekFish';
+    const sameSpeaker=assistant
+      ?m.replyTo===latest.user||(!m.replyTo&&m.group.startsWith('private:'))
+      :m.user===latest.user;
+    if(!sameSpeaker)continue;
+    const related=imageTopic(m.text)||m.id===latest.quotedMessageId;
+    if(!related&&!drawingFollowUp.test(m.text)){
+      if(!assistant)break;
+      continue;
+    }
+    drawing||=related;
+    const excerpt=safeImageText(m.text,280).replace(/[0-9０-９]{5,}/g,'[号码省略]').replace(/\s+/g,' ');
+    const clipped=safeImageText(excerpt,140);
+    if(clipped)lines.unshift((assistant?'肥鱼：':'对方：')+clipped);
+    if(lines.length===4)break;
+  }
+  return drawing&&lines.length?safeImageText(lines.join('\n'),600):undefined;
+}
+
 export const dialogueTime=(at:number)=>projectTime(Math.floor(at/1000)*1000);
 /** Preserve chronology/provenance instead of presenting yesterday as an undated pending request. */
 export function dialogueMessages(dialogue:Message[],batch:Message[],voices?:QQSpeakers):ChatMessage[]{
   if(voices)return labelledDialogue(dialogue,batch,voices);
   const current=new Set(batch.map(m=>m.id));
-  return dialogue.map(m=>({role:m.user==='DeepSeekFish'?'assistant':'user',content:
+  return dialogue.map(m=>m.user==='DeepSeekFish'?{role:'assistant',content:m.text}:{role:'user',content:
     '['+dialogueTime(m.at)+(current.has(m.id)?' · 本轮消息':m.id.startsWith('daily-news:')?' · 早间新闻':'')+'] '+
-    (m.user==='DeepSeekFish'?(m.replyTo?'[回复 QQ '+m.replyTo+'] ':''):
-      '[QQ '+m.user+(m.sender?' '+JSON.stringify(m.sender):'')+'] ')+m.text}));
+    '[QQ '+m.user+(m.sender?' '+JSON.stringify(m.sender):'')+'] '+m.text});
+}
+
+/** Keep routing and news provenance in system data, outside assistant speech. */
+export function assistantDialogueNotes(dialogue:Message[]){
+  return dialogue.flatMap((m,index)=>{
+    if(m.user!=='DeepSeekFish')return [];
+    const replyTo=!m.group.startsWith('private:')?m.replyTo:undefined,news=m.id.startsWith('daily-news:');
+    if(!replyTo&&!news)return [];
+    return [{dialogueIndex:index+1,messageId:m.id,at:dialogueTime(m.at),
+      ...(replyTo?{replyTo}:{}),...(news?{source:'daily-news'}:{})}];
+  });
 }
 
 export const contextTools:ModelTool[]=[{type:'function',function:{name:'read_tool_result',description:'取回本轮工具资料；网页默认只读正文。section可选text/images/links/posts/replies/raw，offset按回执续读；数组按条、文字按字符。不重新联网。',parameters:{type:'object',properties:{resultId:{type:'string'},section:{type:'string',enum:['text','images','links','posts','replies','records','events','raw']},offset:{type:'integer',minimum:0}},required:['resultId'],additionalProperties:false}}}];
-const RECEIPTS=new Set(['generate_image','generate_video','send_image','send_file','send_meme','collect_meme','remember_images','reply','publish_qzone','publish_tieba','apply_tieba_moderator','check_tieba_publication','draft_daily_post']);
+const RECEIPTS=new Set(['generate_image','generate_video','send_image','send_file','send_meme','collect_meme','remember_images','update_image_memory','reply','publish_qzone','publish_tieba','apply_tieba_moderator','check_tieba_publication','draft_daily_post']);
 const WEB_TEXT_TOKENS=4000;
 const CONTEXT_HIGH_WATER=48000;
 type Result={message:ChatMessage;name:string;raw:string;data:any;round:number;body?:string};
@@ -68,7 +109,7 @@ function clipTokens(text:string,limit:number,cost=knowledgeTokens){
 }
 function webView(id:string,r:Result,body:string,older=false){
   const d=r.data,out:Record<string,unknown>={resultId:id};
-  for(const key of ['error','stage','providerCode','providerMessage','httpStatus','url','source','sourceUrl','provider','cached','billing','access','commentsUrl','totalPosts','postsTruncated','imagesTruncated','title','status','coverage','forum','thread','parentPost','target','platformNotice','page','totalPages','totalReported','returned','fetchedAt','latestVerified','notice','unavailable','nextPage','textOffset','nextTextOffset','offset','nextOffset','totalCharacters','truncated','totalImages','totalLinks'])if(d[key]!==undefined)out[key]=d[key];
+  for(const key of ['error','stage','field','reason','hint','providerCode','providerMessage','httpStatus','url','source','sourceUrl','provider','cached','billing','access','commentsUrl','totalPosts','postsTruncated','imagesTruncated','title','status','coverage','forum','thread','parentPost','target','platformNotice','page','totalPages','totalReported','returned','fetchedAt','latestVerified','notice','unavailable','nextPage','textOffset','nextTextOffset','offset','nextOffset','totalCharacters','truncated','totalImages','totalLinks'])if(d[key]!==undefined)out[key]=d[key];
   const posts=tiebaTextPosts(d,body);
   if(posts){
     out.posts=posts;
@@ -92,6 +133,7 @@ export class TurnContext {
   private retired=new WeakSet<ChatMessage>();
   private media:{message:ChatMessage;round:number}[]=[];
   result(name:string,id:string,result:unknown,round:number,parts:ChatPart[]=[]):ChatMessage{
+    result=withToolErrorHints(result);
     const raw=modelTimeJson(result)??'null',message:ChatMessage={role:'tool',tool_call_id:id,content:raw};
     const saved:Result={message,name,raw,data:result,round,body:webBody(name,result)};
     this.results.set(id,saved);
@@ -117,8 +159,13 @@ export class TurnContext {
   }
   images(message:ChatMessage,round:number):ChatMessage{this.media.push({message,round});return message;}
   read(args:any){
-    if(!args||typeof args.resultId!=='string'||Object.keys(args).some(k=>!['resultId','offset','section'].includes(k))||!Number.isSafeInteger(args.offset??0)||(args.offset??0)<0||args.section!==undefined&&!['text','images','links','posts','replies','records','events','raw'].includes(args.section))throw new FishError('INVALID_TOOL_ARGS');
-    const result=this.results.get(args.resultId);if(!result)throw new ProviderError('TOOL_RESULT_NOT_FOUND',{stage:'lookup_tool_result',resultId:args.resultId});
+    if(!args||typeof args.resultId!=='string')throw toolArgumentError('resultId','请填写本轮工具结果中的 resultId 字符串。');
+    const unknown=Object.keys(args).find(k=>!['resultId','offset','section'].includes(k));
+    if(unknown!==undefined)throw toolArgumentError(unknown,'仅允许 resultId、offset 和 section。');
+    if(!Number.isSafeInteger(args.offset??0)||(args.offset??0)<0)throw toolArgumentError('offset','请填写非负整数偏移量。');
+    if(args.section!==undefined&&!['text','images','links','posts','replies','records','events','raw'].includes(args.section))
+      throw toolArgumentError('section','请使用 text、images、links、posts、replies、records、events 或 raw。');
+    const result=this.results.get(args.resultId);if(!result)throw new ProviderError('TOOL_RESULT_NOT_FOUND',{stage:'lookup_tool_result',field:'resultId',resultId:args.resultId});
     const section=args.section??(chatSection(result)??(result.body!==undefined?'text':'raw')),offset=args.offset??0;
     const body=result.body??result.data?.text??result.data?.content;
     const availableSections=['raw',...(typeof body==='string'?['text']:[]),...['images','links','posts','replies','records','events'].filter(k=>Array.isArray(result.data?.[k]))];
@@ -142,7 +189,7 @@ export class TurnContext {
         abridged:true,resultId:id,section:transcript,readWith:'read_tool_result'});
     }
     const {target,before,after,...receipt}=result.data;
-    return modelTimeJson({...receipt,target:target?previewChatEntry(target,300):undefined,
+    return modelTimeJson({...receipt,target:target?{...previewChatEntry(target,300),images:target.images}:undefined,
       before:before?.map((entry:any)=>previewChatEntry(entry,100)),after:after?.map((entry:any)=>previewChatEntry(entry,100)),
       abridged:true,resultId:id,readWith:'read_tool_result'});
   }
@@ -199,10 +246,9 @@ export function contextMetrics(messages:ChatMessage[],tools:ModelTool[]){
 
 function labelledDialogue(dialogue:Message[],batch:Message[],voices:QQSpeakers={}):ChatMessage[]{
   const current=new Set(batch.map(m=>m.id));
-  return dialogue.map(m=>({role:m.user==='DeepSeekFish'?'assistant':'user',content:
+  return dialogue.map(m=>m.user==='DeepSeekFish'?{role:'assistant',content:m.text}:{role:'user',content:
     '['+dialogueTime(m.at)+(current.has(m.id)?' · 本轮消息':m.id.startsWith('daily-news:')?' · 早间新闻':'')+'] '+
     '[说话人：'+qqSpeakerLabel(m.user,m.sender?.card??m.sender?.nickname,voices)+'] '+
-    (m.user==='DeepSeekFish'?(m.replyTo?'[收件人 QQ '+m.replyTo+'] ':''):
-      '[QQ '+m.user+(m.sender?' '+JSON.stringify(m.sender):'')+'] ')+
-    (m.quotedMessageId?'[引用 QQ 消息 ID '+m.quotedMessageId+'] ':'')+m.text}));
+    '[QQ '+m.user+(m.sender?' '+JSON.stringify(m.sender):'')+'] '+
+    (m.quotedMessageId?'[引用 QQ 消息 ID '+m.quotedMessageId+'] ':'')+m.text});
 }

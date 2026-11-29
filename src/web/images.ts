@@ -40,13 +40,18 @@ export const imageFields={subject:'主体',scene:'场景与动作',style:'画风
 export type ImagePlan=Record<keyof typeof imageFields,string>&{gif?:GifOptions};
 export const imageTool:WebTool={type:'function',function:{name:'generate_image',description:'把已经设计好的单张画面方案交给 Codex 内置生图；仅限本次明确的用户画图请求。',parameters:{type:'object',additionalProperties:false,
   properties:{...Object.fromEntries(Object.entries(imageFields).map(([key,label])=>[key,{type:'string',description:label+'，自主补充未指定的细节，最多300字',maxLength:300}])),gif:gifParameters},required:Object.keys(imageFields)}}};
-export function validateImagePlan(args:unknown):ImagePlan{
+export function validateImagePlan(args:unknown):ImagePlan;
+export function validateImagePlan(args:unknown,allowPartial:true):Partial<ImagePlan>;
+export function validateImagePlan(args:unknown,allowPartial=false):Partial<ImagePlan>{
   if(!args||typeof args!=='object'||Array.isArray(args))throw new FishError('INVALID_IMAGE_PLAN');
-  const values=args as Record<string,unknown>,fields=Object.keys(imageFields);
-  if(Object.keys(values).some(k=>!fields.includes(k)&&k!=='gif')||fields.some(k=>typeof values[k]!=='string'||!(values[k] as string).trim()||(values[k] as string).length>300))throw new FishError('INVALID_IMAGE_PLAN');
-  const plan:ImagePlan=Object.fromEntries(fields.map(k=>[k,redact((values[k] as string).trim())])) as Record<keyof typeof imageFields,string>;
+  const values=args as Record<string,unknown>,allowed=Object.keys(imageFields) as (keyof typeof imageFields)[];
+  const fields=allowPartial?allowed.filter(key=>values[key]!==undefined):allowed;
+  if(!fields.length||Object.keys(values).some(k=>!Object.hasOwn(imageFields,k)&&k!=='gif')||
+     fields.some(k=>typeof values[k]!=='string'||!(values[k] as string).trim()||(values[k] as string).length>300))throw new FishError('INVALID_IMAGE_PLAN');
+  const plan=Object.fromEntries(fields.map(k=>[k,redact((values[k] as string).trim())])) as Partial<ImagePlan>;
   if(values.gif!==undefined)plan.gif=validateGif(values.gif);
-  if(Object.keys(imageFields).map(k=>plan[k as keyof typeof imageFields]).join('').length>1800)throw new FishError('INVALID_IMAGE_PLAN');return plan;
+  if(fields.map(k=>plan[k]).join('').length>1800)throw new FishError('INVALID_IMAGE_PLAN');
+  return plan;
 }
 export class WebImages{
   constructor(private root:string,private store:Store,private ledger:Ledger,private cfg:()=>Config,private mock:boolean,private quota:CodexQuotaMonitor,private runner?:ImageRunner){

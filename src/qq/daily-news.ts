@@ -216,6 +216,7 @@ export class DailyNews {
       this.save(day,{state:'sent',error:null});
       this.memory.record({id:m.id,conversation:m.group,actor:'DeepSeekFish',replyTo:s.owner,role:'assistant',text:draft.text,at:this.now(),source:'daily-news'});
       this.store.db.prepare('INSERT OR IGNORE INTO messages(id,grp,usr,text,at,mentioned,event,reply_to) VALUES (?,?,?,?,?,?,?,?)').run(m.id,m.group,'DeepSeekFish',draft.text,this.now(),0,'ordinary',s.owner);
+      this.memory.syncMessages();
       this.store.prune(this.cfg().historyHours,this.cfg().windowSize);return {state:'sent',day};
     }catch(e){
       const row=this.row(day)!,info=sendFailure(e,'send_daily_news',row.state==='sending'?'dispatch':'before'),safe=info.deliveryStatus==='failed';

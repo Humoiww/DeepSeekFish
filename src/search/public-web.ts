@@ -7,7 +7,7 @@ import { Parser } from 'htmlparser2';
 import { FishError,codeOf } from '../types.js';
 import { publicUrl } from './provider.js';
 import { pageEvidence } from './evidence.js';
-import { bilibiliSpace } from './bilibili.js';
+import { bilibiliSpace, bilibiliVideos } from './bilibili.js';
 import {twitterPage} from './twitter.js';
 import {redditPage} from './reddit.js';
 import {blueskyPage} from './bluesky.js';
@@ -189,7 +189,7 @@ export async function browsePage(url:string,offset=0,signal?:AbortSignal,reader:
   }
   if(tieba)return {...tieba,text:tieba.text.slice(textOffset,textOffset+5000),textOffset,nextTextOffset:textOffset+5000<tieba.text.length?textOffset+5000:null,
     images:tieba.images.slice(offset,offset+25),links:tieba.links.slice(offset,offset+25),totalImages:tieba.images.length,totalLinks:tieba.links.length,nextOffset:Math.max(tieba.images.length,tieba.links.length)>offset+25?offset+25:null};
-  const feed=await bilibiliSpace(url,reader,signal);
+  const feed=await bilibiliSpace(url,reader,signal)??await bilibiliVideos(url,reader,signal);
   if(feed)return {...feed,text:feed.text.slice(textOffset,textOffset+5000),textOffset,nextTextOffset:textOffset+5000<feed.text.length?textOffset+5000:null,
     images:feed.images.slice(offset,offset+25),links:feed.links.slice(offset,offset+25),totalImages:feed.images.length,totalLinks:feed.links.length,nextOffset:Math.max(feed.images.length,feed.links.length)>offset+25?offset+25:null};
   for(const read of [twitterPage,redditPage,blueskyPage,mastodonPage]){

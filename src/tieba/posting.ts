@@ -1,3 +1,4 @@
+import {imageRefHint} from '../qq/image-ref.js';
 import {OUTBOUND_VOICE_HINT,extractKaomoji} from '../character.js';
 import {ProviderError} from '../diagnostics.js';
 import {toolFailure} from '../agent/tool-feedback.js';
@@ -79,8 +80,8 @@ export const rejectedLoadFailureSql=`(state='rejected' AND json_extract(result,'
  AND json_extract(result,'$.receipt.id') IS NULL AND json_extract(result,'$.receipt.postId') IS NULL
  AND json_extract(result,'$.receipt.pid') IS NULL AND COALESCE(json_extract(result,'$.receipt.idGenerated'),0)=0
  AND COALESCE(json_extract(result,'$.receipt.notSubmitted'),0)=0 AND COALESCE(json_extract(result,'$.receipt.challenge'),0)=0)`;
-const publishFields=['action','forumId','title','content','sectionId','target','replyScope','threadId','postId','page','subPostId','commentPage','imageIds'];
-const modelPublishFields=['action','forumId','title','content','sectionId','target','replyScope','imageIds'];
+const modelPublishFields=['action','forumId','target','replyScope','targetTopic','title','sectionId','content','imageIds'];
+const publishFields=[...modelPublishFields,'threadId','postId','page','subPostId','commentPage'];
 const bigFishThread=(v:Partial<PublishInput>)=>v.action==='thread'&&v.forumId===BIG_FISH_FORUM.id;
 const sectionRequired='在大肥鱼吧发新帖必须选一个话题分区。先用 get_tieba_sections 查当前分区，按标题和正文选最合适的一项，再传入它的 sectionId。';
 class PublishInputError extends FishError {
@@ -97,6 +98,13 @@ export function publishInput(v:any):PublishInput{
  if(!v||typeof v!=='object'||Array.isArray(v))invalidInput('$','入参必须是对象。');
  const unknown=Object.keys(v).find(k=>!publishFields.includes(k));
  if(unknown)invalidInput(/^[a-zA-Z_][a-zA-Z_0-9]{0,39}$/.test(unknown)?unknown:'$','不支持此参数。预演或真实发布由管理员配置，先用get_tieba_account查看posting.mode；单次调用不能传preview或mode切换模式。');
+ if(Object.hasOwn(v,'targetTopic')){
+  const {targetTopic,...input}=v;
+  if(typeof targetTopic!=='string'||!targetTopic.trim()||targetTopic.length>120||targetTopic.includes('\0')){
+   invalidInput('targetTopic','请填写目标帖子的简短标题或本帖主题，至多120字符，不能含空字符。');
+  }
+  v=input;
+ }
  if(v.replyScope!==undefined&&v.target===undefined)invalidInput('replyScope','replyScope 和读取到的目标链接 target 一起使用。');
  if(v.target!==undefined){
   if(v.action!=='reply')invalidInput('target','target仅用于reply；新主题使用thread、标题和正文。');
@@ -145,7 +153,7 @@ export function publishInputFeedback(v:unknown){
   if(!(e instanceof PublishInputError))throw e;
   return {error:e.code,stage:'input_validation',submissionStatus:'not_submitted',deliveryStatus:'failed',submitted:false,published:false,requestSent:false,
    issue:{field:e.field,reason:e.reason},allowedFields:modelPublishFields,
-   requiredByAction:{thread:['action','forumId','content','title'],bigFishThread:['action','forumId','content','title','sectionId'],reply:['action','forumId','content','target']}};
+   requiredByAction:{thread:['action','forumId','targetTopic','title','content'],bigFishThread:['action','forumId','targetTopic','title','sectionId','content'],reply:['action','forumId','target','targetTopic','content']}};
  }
 }
 export function publishSectionFeedback(v:any,options?:BigFishPostingSections){
@@ -512,5 +520,24 @@ export const tiebaTools:ModelTool[]=[
  {type:'function',function:{name:'get_tieba_mentions',description:'只读查看自己贴吧账号收到的公开 @ 通知。page 翻页；有 replyTarget 时可配合该条的 replyScope 回复。',parameters:{type:'object',properties:{page:{type:'integer',minimum:1,maximum:10000}},additionalProperties:false}}},
  {type:'function',function:{name:'get_tieba_account',description:'查看自己的贴吧身份、实际关注的吧和发言模式。其他吧仍可用browse_page阅读。',parameters:{type:'object',properties:{},additionalProperties:false}}},
  {type:'function',function:{name:'get_tieba_sections',description:'只读查询大肥鱼吧实时可选的发帖分区及写作建议。发大肥鱼吧新帖前先查，按你的标题和正文自己选其中一个。',parameters:{type:'object',properties:{},additionalProperties:false}}},
- {"type":"function","function":{"name":"publish_tieba","description":"在已关注的吧创建主题或回复读取结果中的 replyTarget；目标链接决定回复层级，大肥鱼吧的新主题需选分区。deliveryStatus='queued' 表示已进入通用贴吧队列，按队列设置的间隔在后台放行，不是失败；不要重试或重复提交，稍后用 check_tieba_publication({requestId}) 查询真实回执。","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["thread","reply"],"description":"thread创建新主题；reply回复target指定的主题、楼层或子回复。"},"forumId":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"实际关注吧ID，必须与目标所属吧一致。"},"content":{"type":"string","minLength":1,"maxLength":20000,"description":"发表的纯文本正文。分段用真正换行，JSON字符串只转义一次；不要把换行重复转义成字面反斜杠n。代码或需要原样展示的转义示例请用反引号包住。"+OUTBOUND_VOICE_HINT+" 贴吧用颜文字时优先按当下情绪从末尾随机颜文字范例里挑选换样，避免连续沿用前文或旧帖里刚用过的同一个。"},"title":{"type":"string","minLength":1,"maxLength":200,"description":"仅thread必填的新主题标题。用本鱼平常的口吻写个短标题。"},"sectionId":{"type":"string","pattern":"^[1-9][0-9]{0,19}$","description":"大肥鱼吧的thread必填。只传本轮get_tieba_sections返回的一个可选分区ID。"},"replyScope":{"type":"string","enum":["thread","floor","subreply"],"description":"可省略，也可沿用通知返回的 replyScope。thread 表示盖新楼，floor 和 subreply 的具体回复对象由原目标链接决定。"},"imageIds":{"type":"array","items":{"type":"string","pattern":"^[a-zA-Z0-9-]{1,180}$"},"maxItems":9,"uniqueItems":true,"description":"可选。发新主题或盖新楼时，按顺序列出用于配图的图库 ID，例如 generate_image 返回的 catalogId。楼中楼请省略此项。"},"target":{"type":"string","maxLength":4096,"description":"仅reply必填。盖新楼用thread.replyTarget或threadReplyTarget。回具体楼层或子回复时，使用该对象的replyTarget。"}},"required":["action","forumId","content"],"additionalProperties":false}}}
+ {type:'function',function:{
+  name:'publish_tieba',
+  description:"在已关注的吧创建主题或回复读取结果中的 replyTarget；目标链接决定回复层级，大肥鱼吧的新主题需选分区。deliveryStatus='queued' 表示已进入通用贴吧队列，按队列设置的间隔在后台放行，不是失败；不要重试或重复提交，稍后用 check_tieba_publication({requestId}) 查询真实回执。",
+  parameters:{
+   type:'object',
+   properties:{
+    action:{type:'string',enum:['thread','reply'],description:'thread创建新主题；reply回复target指定的主题、楼层或子回复。'},
+    forumId:{type:'string',pattern:'^[1-9][0-9]{0,19}$',description:'实际关注吧ID，必须与目标所属吧一致。'},
+    target:{type:'string',maxLength:4096,description:'仅reply必填。盖新楼用thread.replyTarget或threadReplyTarget。回具体楼层或子回复时，使用该对象的replyTarget。'},
+    replyScope:{type:'string',enum:['thread','floor','subreply'],description:'可省略，也可沿用通知返回的 replyScope。thread 表示盖新楼，floor 和 subreply 的具体回复对象由原目标链接决定。'},
+    targetTopic:{type:'string',minLength:1,maxLength:120,description:'仅用于锚定发言对象：回复时填写目标帖子的简短标题，发新主题时填写本帖主题。此字段不会发送到贴吧。'},
+    title:{type:'string',minLength:1,maxLength:200,description:'仅thread必填的新主题标题。用本鱼平常的口吻写个短标题。'},
+    sectionId:{type:'string',pattern:'^[1-9][0-9]{0,19}$',description:'大肥鱼吧的thread必填。只传本轮get_tieba_sections返回的一个可选分区ID。'},
+    content:{type:'string',minLength:1,maxLength:20000,description:'发表的纯文本正文。分段用真正换行，JSON字符串只转义一次；不要把换行重复转义成字面反斜杠n。代码或需要原样展示的转义示例请用反引号包住。'+OUTBOUND_VOICE_HINT+' 贴吧用颜文字时优先按当下情绪从末尾随机颜文字范例里挑选换样，避免连续沿用前文或旧帖里刚用过的同一个。'},
+    imageIds:{type:'array',items:{type:'string',pattern:'^[a-zA-Z0-9-]{1,180}$'},maxItems:9,uniqueItems:true,description:'可选。发新主题或盖新楼时，按顺序列出用于配图的图库 ID，例如 generate_image 返回的 catalogId。楼中楼请省略此项。'+imageRefHint},
+   },
+   required:['action','forumId','targetTopic','content'],
+   additionalProperties:false,
+  },
+ }},
 ];

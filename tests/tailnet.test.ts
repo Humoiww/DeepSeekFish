@@ -45,6 +45,16 @@ test('tailnet gateway validates origin, preserves auth/stream, strips approval a
       assert.equal((await call(route,{Origin:'https://evil.example'},'POST')).status,403);
       assert.equal((await call(route)).status,403);
     }
+    for(const route of ['/api/bilibili/videos','/api/bilibili/video-timeline','/api/bilibili/video-settings']){
+      assert.equal((await call(route)).status,200);
+      assert.equal((await call(route,{Origin:'https://evil.example'})).status,403);
+    }
+    for(const route of ['/api/bilibili/video-prepare','/api/bilibili/video-follow','/api/bilibili/video-job']){
+      assert.equal((await call(route,{},'POST')).status,200);
+      assert.equal((await call(route)).status,403);
+    }
+    assert.equal((await call('/api/bilibili/video-settings',{},'POST')).status,200);
+    assert.equal((await call('/v1/video-submit',{},'POST')).status,403);
     for(const route of ['/neon.js','/api/neon','/api/neon/record?kind=codex&id=x','/api/activity/active','/api/opencode/models?keySlot=work']){
       assert.equal((await call(route)).status,200);
       assert.equal((await call(route,{},'POST')).status,403);

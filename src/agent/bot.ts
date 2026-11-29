@@ -8,7 +8,7 @@ import { externalPeopleTool,type ExternalPeople } from '../memory/external-peopl
 import type { Affect } from '../affect.js';
 import {clockPrompt,modelTimeJson} from '../time.js';
 import {ProviderError} from '../diagnostics.js';
-import {toolFailure,toolArgs,sendFailure,UnreadFeedback,actionState} from '../agent/tool-feedback.js';
+import {toolFailure,toolArgs,toolArgumentError,sendFailure,UnreadFeedback,actionState} from '../agent/tool-feedback.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -30,23 +30,32 @@ import { echoKey } from '../qq/adapter.js';
 import { OUTBOUND_VOICE_HINT,characterPrompt,personalityPrefix,personalityPrompt,appearancePrompt } from '../character.js';
 import { MemoryJournal,dayStart,recallTools,crossConversationRecallTools } from '../memory/journal.js';
 import { memoryIndexTools } from '../memory/index.js';
-import {activityChainActive,activityChainCancelTool,activityChainPlan,activityChainStartTool,activityChainStatusReceipt,activityChainStatusTool,type ActivityChains} from '../qq/activity-chain.js';
-import { recentDialogue,dialogueMessages,dialogueTime,TurnContext,contextTools,contextMetrics } from './context.js';
+import {activityChainActive,activityChainCancelTool,activityChainPlan,activityChainStartTool,foregroundActivityChainStartTool,activityChainStatusReceipt,activityChainStatusTool,type ActivityChains} from '../qq/activity-chain.js';
+import { recentDialogue,recentDrawingContext,dialogueMessages,dialogueTime,TurnContext,contextTools,contextMetrics } from './context.js';
 import { PersonMemory } from '../memory/people.js';
 import { qqResources,qqImageActivity } from '../qq/resources.js';
 import { qqChatTools,imageLibraryTools,fileTools,sendQQMessage } from '../qq/chat-tools.js';
 import { QQImageClient } from '../qq/image-client.js';
 import { QQImageLibrary } from '../qq/image-library.js';
 import { QzoneMemory } from '../memory/qzone.js';
+import {assistantDialogueNotes} from './context.js';
 import { hasToolMarkup } from './tool-protocol.js';
 import {isPromptNumberBlocked,PromptNumberGuard,privateQQNumbers} from './prompt-numbers.js';
-import { QQMedia,mediaTools } from '../qq/media.js';
+import { QQMedia,mediaTools,updateImageMemoryTool } from '../qq/media.js';
 import { ForwardRecords,forwardTools,readQQQuoteTool,requestsForwardAnnotation,requestsQuoteContext } from '../qq/forward.js';
 
 import {sendLibraryImage,sendCatalogFile} from '../qq/file-delivery.js';
 import { qqContextPrompt } from '../prompts.js';
 import {boundDevelopmentOwner,developmentHandoff,developmentIntent,developmentMessages,developmentStatus,developmentStatusTool,developmentTool} from '../development/intake.js';
-import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,readCuriosityTool,listConversationsTool} from './shared-tools.js';
+import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,readCuriosityTool,listConversationsTool,validateToolArguments} from './shared-tools.js';
+import {workspaceAllowed,workspaceTools,type WorkspaceAccess,type WorkspaceToolAccess} from '../windows-workspace/tools.js';
+import {bilibiliAllowed,bilibiliModelTools} from '../bilibili/tools.js';
+import {bilibiliVideoTools,videoToolsAllowed} from '../bilibili/video-tools.js';
+import type {BilibiliVideoService} from '../bilibili/video-service.js';
+import {nurseryAllowed,nurseryModelTools,isNurseryTool} from '../nursery/tools.js';
+import {NurseryClient,redactNurserySecrets,hasNurseryToken} from '../nursery/client.js';
+
+export const hasDevelopmentKeyword=(text:string)=>/neon/i.test(text);
 
 export class Bot {
   private pending=new Map<string,{group:string;messages:Message[];timer:NodeJS.Timeout}>();
@@ -59,6 +68,9 @@ export class Bot {
   private videos:QQVideoRenderer;
   readonly memory:MemoryJournal;
   activityChains?:ActivityChains;
+  windowsWorkspace?:WorkspaceAccess;
+  bilibiliVideos?:BilibiliVideoService;
+  nursery?:NurseryClient;
   constructor(private root:string,private cfg:()=>Config,public store:Store,public ledger:Ledger,
     private model:BudgetedModel,public tasks:Tasks,private search:SearchService,private image:ImageProvider,public transport:Transport,private people?:PersonMemory,private imageClient?:QQImageClient,private qzone?:QzoneMemory,private media?:QQMedia,private forwards?:ForwardRecords,private receivedAttachments?:QQAttachments,private affect?:Affect,private externalPeople?:{memory:ExternalPeople;owner:()=>string}){
     this.gate=new SocialGate(cfg,ledger);tasks.onComplete=t=>this.deliver(t,JSON.parse(t.source));
@@ -100,13 +112,14 @@ export class Bot {
     const archiveText=redact(this.forwards?this.forwards.observe(m):m.text).slice(0,16000);
     m={...m,text:archiveText.slice(0,2000)};
     if(this.store.db.prepare('SELECT key FROM cache WHERE key=? AND expires>?').get(echoKey(m.group,m.text),Date.now()))return;
-    if(!this.store.observe(m,c.historyHours,c.windowSize))return;
+    this.memory.syncMessages();
+    if(!this.store.observe(redactNurserySecrets(m),c.historyHours,c.windowSize))return;
     if(m.attachments){
       try{this.receivedAttachments?.observe(m);}
       catch(e){this.store.audit('qq-attachment-observation',m.group,JSON.stringify(errorDiagnostic(e)));}
       const {attachments:_attachments,qqAccount:_qqAccount,...message}=m;m=message;
     }
-    this.memory.record({id:m.id,conversation:m.group,actor:m.user,sender:m.sender,role:'user',text:archiveText,at:Date.now(),quotedMessageId:m.quotedMessageId});
+    this.memory.record({id:m.id,conversation:m.group,actor:m.user,sender:m.sender,role:'user',text:redactNurserySecrets(archiveText),at:Date.now(),quotedMessageId:m.quotedMessageId});
     this.corpusFeedback(inbound);
     if(m.text.startsWith('/fish ')){
       if(/^\/fish\s+cancel\b/.test(m.text)){await this.command(m);return;}
@@ -114,7 +127,7 @@ export class Bot {
     }
     if(!inbound.forwards?.length&&!inbound.quotedMessageId&&!inbound.replyTo){
       const source=JSON.stringify(['qq',inbound.qqAccount??inbound.oneBotDirect?.self??c.qqTransport,m.group,m.id]);
-      try{this.affect?.feedback(source,inbound.oneBotDirect?.text??inbound.text,
+      try{this.affect?.feedback(source,redactNurserySecrets(inbound.oneBotDirect?.text??inbound.text),
         m.mentioned||m.group.startsWith('private:'),c.names);}catch{/* Chat remains available if state recording fails. */}
     }
     // Different group members must not overwrite the triggering person's
@@ -141,11 +154,16 @@ export class Bot {
   async flush():Promise<void>{for(const group of this.pending.keys())this.flushGroup(group);await Promise.all(this.chains.values());}
   private corpusFeedback(m:Message){
     if(m.bot||m.forwards?.length||m.quotedMessageId||m.replyTo||m.user==='DeepSeekFish'||m.user===(m.qqAccount??m.oneBotDirect?.self))return;
-    try{this.corpus.observeFeedback({platform:'qq',conversation:m.group,contextId:m.id,accounts:[m.user]},m.oneBotDirect?.text??m.text,
+    try{this.corpus.observeFeedback({platform:'qq',conversation:m.group,contextId:m.id,accounts:[m.user]},redactNurserySecrets(m.oneBotDirect?.text??m.text),
       this.cfg().admins.includes(m.user)||boundDevelopmentOwner(this.root)===m.user,m.id);}
     catch(error){this.store.audit('corpus-feedback',m.group,JSON.stringify(errorDiagnostic(error)));}
   }
   private async respond(batch:Message[],acceptedAt=Date.now()):Promise<void>{
+    const providedNurseryToken=batch.flatMap(m=>nurseryAllowed(this.cfg(),boundDevelopmentOwner(this.root),m)?
+      [...m.text.matchAll(/(?:^|[^A-Za-z0-9_-])(fish_[A-Za-z0-9_-]{8,128})(?![A-Za-z0-9_-])/g)].map(match=>match[1]):[]).at(-1);
+    // Owner-supplied credentials stay in this closure, outside model prompts,
+    // provider prompt records, native tool arguments, and activity logs.
+    batch=batch.map(m=>redactNurserySecrets(m));
     const last=batch.at(-1)!;const c=this.cfg();
     if(!c.enabled||!conversationAllowed(c,last.group))return;
     for(const message of batch)this.corpusFeedback(message);
@@ -174,40 +192,51 @@ export class Bot {
       const PERSONA=personalityPrompt(this.root),SYSTEM=qqContextPrompt(this.root);
       let mood='';try{mood=this.affect?.expression()??'';}catch{/* The base persona is still available. */}
       const personaMessage:ChatMessage={role:'system',content:PERSONA};
-      const devSources=developmentMessages(this.root,batch,c);
+      const ownerSources=c.qqTransport==='onebot'?developmentMessages(this.root,batch,c):[];
+      const devSources=ownerSources.filter(source=>hasDevelopmentKeyword(source.text));
       const privateMemory=last.group==='private:'+last.user&&conversationAllowed(c,last.group);
-      const chainContext=this.activityChains&&(privateMemory&&boundDevelopmentOwner(this.root)===last.user||devSources.length)?
-        activityChainActive(this.store,last.user).map(({title,nextStep,...state})=>privateMemory?{...state,title,nextStep}:state):undefined;
+      const chainContext=this.activityChains&&(privateMemory&&boundDevelopmentOwner(this.root)===last.user||ownerSources.length)?
+        activityChainActive(this.store,last.user).map(({title,nextStep,...state})=>{
+          const showDetails=privateMemory&&(devSources.length>0||!/neon|request_development|development_status|developmentMessages|ask_development/i.test(JSON.stringify([title,nextStep])));
+          return showDetails?{...state,title,nextStep}:state;
+        }):undefined;
       const identity={self:(await this.transport.identity?.())?.userId,speaker:last.user,...(last.sender?{sender:last.sender}:{})};
       const corpus=this.corpus;
       const corpusContext={platform:'qq' as const,conversation:last.group,contextId:last.id,accounts:[last.user,...(identity.self?[identity.self]:[])]};
       const voices={self:identity.self,contact:last.group.startsWith('private:')?last.user:undefined};
       const recent=recentDialogue(history,batch),contextSince=recent[0]?.at??last.at,contextUntil=last.at,contextIds=recent.map(m=>m.id);
+      const recentReplies=assistantDialogueNotes(recent);
       const quotedMessageIds=[...new Set(batch.flatMap(m=>m.quotedMessageId?[m.quotedMessageId]:m.forwards?.length?[m.id]:[]))];
       const quotedMessages=quotedMessageIds.map(messageId=>{
         const entry=this.memory.quotedMessage(last.group,messageId);
         const message=entry?.role==='assistant'&&hasToolMarkup(entry.text)?undefined:entry;
         const forwards=this.forwards?.byMessage(last.group,messageId)??[];
+        const indexed=this.media?.byMessage(last.group,messageId),images=indexed?.images??[];
         return {
           messageId,
-          ...(message?{
-            speakerLabel:qqSpeakerLabel(message.actor,message.sender?.card??message.sender?.nickname,voices),
+          ...(message||images.length?{speakerLabel:qqSpeakerLabel(message?.actor??indexed?.sender,message?.sender?.card??message?.sender?.nickname,voices)}:{}),
+          ...(message&&!(images.length&&indexed?.sender==='DeepSeekFish')?{
             text:message.text.slice(0,500),
             ...(message.text.length>500?{recallId:message.id,textTruncated:true}:{}),
           }:{}),
           ...(forwards.length?{forwards}:{}),
-          ...(!message&&!forwards.length?{status:'quoted_message_unavailable'}:{}),
+          ...(images.length?{images}:{}),
+          ...(!message&&!forwards.length&&!images.length?{status:'quoted_message_unavailable'}:{}),
         };
       });
       const feedback=new UnreadFeedback(this.store,'qq:'+last.group+':'+last.user);
+      const previousFeedback=feedback.previous();
+      if(!devSources.length&&previousFeedback.previousToolErrors)previousFeedback.previousToolErrors=
+        previousFeedback.previousToolErrors.filter(row=>!['request_development','development_status','ask_development'].includes(row.tool));
       const {day,timezone,...resources}=qqResources(c,this.ledger,last.group,last.user);
       const context={character:{appearance:appearancePrompt(this.root),referenceId:'character'},timezone,day,qqIdentity:identity,
         currentTurn:{messageId:last.id,at:dialogueTime(last.at),historySince:dialogueTime(contextSince)},
+        ...(recentReplies.length?{recentReplies}:{}),
         ...(quotedMessages.length?{quotedMessages}:{}),
         ...(this.receivedAttachments&&identity.self?{recentAttachments:this.receivedAttachments.recent(last.group,identity.self,contextIds)}:{}),
         ...(this.forwards?{forwardedChats:this.forwards.recent(last.group,0,3,contextSince,contextUntil)}:{}),
         actions:qqImageActivity(this.ledger,last.group,last.id,contextIds),...this.media?.context(last.group,contextSince,contextUntil,contextIds),
-        ...resources,...feedback.previous(),...(mood?{mood}:{})},payload=modelTimeJson(context);
+        ...resources,...previousFeedback,...(mood?{mood}:{})},payload=modelTimeJson(context);
       const dialogue=dialogueMessages(recent,batch,voices);
       const messages:ChatMessage[]=[{role:'system',content:SYSTEM},{role:'system',content:payload},...dialogue];
       if(chainContext)messages.splice(2,0,{role:'system',content:
@@ -217,12 +246,29 @@ export class Bot {
         '结合近聊，普通闲聊由你直接回复主人。找 Neon小猫提开发需求、改代码、修 Bug、加功能、查源码、确认方案以及后续追问或提醒，一律只用 request_development。需求列了多个改动点也照样用这个工具。对同一主人的追问或提醒，再调用一次 request_development，后台会接上 Neon小猫的主会话。\n'+
         'activity_chain_start 只用于你自己连续执行多个前台平台动作，例如查贴吧、回帖、画图、发 QQ 空间。开发需求及向 Neon小猫的追问都不能用它。安排前台步骤时保留帖子链接和楼层等条件，回执带 chainId 才说明建链成功。\n'+
         modelTimeJson({developmentMessages:devSources.map((source,i)=>({messageNumber:i+1,text:redact(source.text)}))})});
+      else if(this.activityChains&&ownerSources.length)messages.splice(2,0,{role:'system',content:
+        '需要连续执行多个前台平台动作时，可用 activity_chain_start 安排有序 steps 或单项 nextStep。保留链接、楼层等目标条件，回执带 chainId 才表示建链成功。messageNumber 对应本轮 ownerMessages 编号。\n'+
+        modelTimeJson({ownerMessages:ownerSources.map((source,i)=>({messageNumber:i+1,text:redact(source.text).replace(/request_development|development_status|developmentMessages|ask_development/gi,'[名称省略]')}))})});
       const turnContext=new TurnContext();
+      const workspace:WorkspaceToolAccess|undefined=this.windowsWorkspace&&{...this.windowsWorkspace,channel:'qq'};
+      const video=workspace&&this.bilibiliVideos?{service:this.bilibiliVideos,workspace}:undefined;
+      const library=new QQImageLibrary(this.root,this.store);
       const shared=new SharedTools({
         root:this.root,store:this.store,memory:this.memory,context:turnContext,signal:this.controller.signal,
-        cfg:this.cfg,allowedRecall:conversation=>last.group==='private:'+last.user&&conversationAllowed(this.cfg(),last.group)&&this.cfg().groupChatSearch&&this.cfg().groups.includes(conversation),
+        cfg:this.cfg,workspace,video,bilibiliOwner:()=>boundDevelopmentOwner(this.root),
+        nursery:this.nursery,nurseryOwner:()=>boundDevelopmentOwner(this.root),nurseryChannel:'qq',
+        nurseryProvidedToken:()=>providedNurseryToken,
+        nurseryReceipt:async receipt=>{
+          if(!nurseryAllowed(this.cfg(),boundDevelopmentOwner(this.root),last))throw new FishError('TOOL_NOT_ALLOWED');
+          this.controller.signal.throwIfAborted();
+          // This credential receipt deliberately bypasses ordinary chat archives.
+          const link=typeof receipt.watchUrl==='string'&&receipt.watchUrl.startsWith('https://dafeiyutuo.com/')?'\n房间：'+redactNurserySecrets(receipt.watchUrl):'';
+          try{await this.transport.send(last,'托儿所园牌：'+receipt.token+link);}
+          catch{throw new FishError('NURSERY_OWNER_RECEIPT_UNCONFIRMED');}
+        },
+        allowedRecall:conversation=>last.group==='private:'+last.user&&conversationAllowed(this.cfg(),last.group)&&this.cfg().groupChatSearch&&this.cfg().groups.includes(conversation),
         search:this.search,searchEnabled:()=>this.cfg().search,searchActor:last.user,
-        library:new QQImageLibrary(this.root,this.store),media:this.media,forwards:this.forwards,people:this.people,qzone:this.qzone,
+        library,media:this.media,forwards:this.forwards,people:this.people,qzone:this.qzone,
         identity,voices,externalPeople:externalPeople(),quotedMessageIds,corpusContext,memoryOrigin:'chat:'+last.id,guard:()=>this.controller.signal.throwIfAborted(),
         view:(message,ids)=>this.imageClient!.view(message,ids,this.controller.signal),
         collectOriginal:async(message,id)=>{
@@ -242,7 +288,8 @@ export class Bot {
         const current=messages.at(-1)!;
         messages[messages.length-1]=turnContext.images({...current,content:[{type:'text',text:String(current.content)},...this.media!.parts(last.group,incoming)]},-1);
       }
-      const tools=[...(privateMemory&&c.groupChatSearch?crossConversationRecallTools():recallTools),...contextTools,...knowledgeTools,...(this.forwards?forwardTools:[]),...(this.receivedAttachments?receivedAttachmentTools:[]),...(c.search?[...tieba,...webTools,...browseTools.filter(t=>t.function.name==='browse_page'||this.media)]:[]),...qqChatTools(!!this.people,!!this.imageClient&&c.images,!!this.qzone),...(this.imageClient?imageLibraryTools():[]),...(this.transport.attachment?[videoTool,...fileTools()]:[]),...(this.media&&this.transport.meme?mediaTools(mediaIds):[])];
+      const galleryTools=this.media?(this.transport.meme?mediaTools(mediaIds,mediaIds.map(id=>this.media!.describe(last.group,id).ref)):[updateImageMemoryTool]):[];
+      const tools=[...(privateMemory&&c.groupChatSearch?crossConversationRecallTools():recallTools),...contextTools,...knowledgeTools,...(this.forwards?forwardTools:[]),...(this.receivedAttachments?receivedAttachmentTools:[]),...(c.search?[...tieba,...webTools,...browseTools.filter(t=>t.function.name==='browse_page'||this.media)]:[]),...qqChatTools(!!this.people,!!this.imageClient&&c.images,!!this.qzone),...(this.imageClient?imageLibraryTools():[]),...(this.transport.attachment?[videoTool,...fileTools()]:[]),...galleryTools];
       tools.push(...corpus.tools(corpusContext));
       if(quotedMessageIds.length)tools.push(readQQQuoteTool);
       if(c.qqTransport==='onebot'&&last.group==='private:'+last.user)tools.push(sendQQMessage);
@@ -255,14 +302,18 @@ export class Bot {
         tools.push(developmentTool);
         if(this.activityChains)tools.push(activityChainStartTool);
         if(privateMemory)tools.push(developmentStatusTool);
-      }
+      }else if(this.activityChains&&ownerSources.length)tools.push(foregroundActivityChainStartTool);
+      if(workspaceAllowed(c,workspace,last))tools.push(...workspaceTools);
+      if(videoToolsAllowed(c,video,last))tools.push(...bilibiliVideoTools);
+      if(bilibiliAllowed(c,boundDevelopmentOwner(this.root),last))tools.push(...bilibiliModelTools);
+      if(nurseryAllowed(c,boundDevelopmentOwner(this.root),last))tools.push(...nurseryModelTools);
       const used=new Set<string>(),trace:any[]=[];let calls=0,imageRequested=false,memeSent=false;
       let imageOutcome:Record<string,unknown>|undefined;const memeResults=new Map<string,Record<string,unknown>>();
       const visibleImages=new Set(mediaIds);
-      const maxRounds=24,maxCalls=64;let repaired=false,protocolRepairs=0;
+      const maxRounds=24,maxCalls=64;let repaired=false,protocolRepairs=0,emptyRetries=0;
       const tracePath='runtime/logs/qq/'+randomUUID()+'.json';makeDir(this.root,'runtime/logs/qq');
       const startedAt=Date.now();let finishedAt:number|undefined,traceState='running',lastAction:any;
-      const saveTrace=()=>writeActivityLogAtomic(this.root,tracePath,JSON.stringify(diagnosticSafe({conversation:last.group,messageId:last.id,request:last.text,at:Date.now(),startedAt,finishedAt,state:traceState,system:SYSTEM,personality:PERSONA,inputContext:{context,dialogue},toolPolicy:'model-choice',imageRequested,received:incoming,contextSize:{systemCharacters:SYSTEM.length+PERSONA.length,personaCharacters:PERSONA.length,toolSchemaBytes:Buffer.byteLength(JSON.stringify(tools)),contextBytes:Buffer.byteLength(payload),historyMessages:dialogue.length},trace}),null,2));
+      const saveTrace=()=>writeActivityLogAtomic(this.root,tracePath,JSON.stringify(diagnosticSafe(redactNurserySecrets({conversation:last.group,messageId:last.id,request:last.text,at:Date.now(),startedAt,finishedAt,state:traceState,system:SYSTEM,personality:PERSONA,inputContext:{context,dialogue},toolPolicy:'model-choice',imageRequested,received:incoming,contextSize:{systemCharacters:SYSTEM.length+PERSONA.length,personaCharacters:PERSONA.length,toolSchemaBytes:Buffer.byteLength(JSON.stringify(tools)),contextBytes:Buffer.byteLength(payload),historyMessages:dialogue.length},trace})),null,2));
       saveTrace();
       try{
         // Match and account once per turn; tool rounds reuse this reference.
@@ -311,6 +362,16 @@ export class Bot {
             answerInput=repairMessages;
             completion=await traceModel(trace,saveTrace,modelPayload(this.cfg(),repairMessages,maxOutputTokens,options),round,onReservation=>this.model.complete(last.group,last.user,repairMessages,{...options,onReservation}),{repair:true,stage:'closing'});
           }
+          if(!completion.text.trim()&&!completion.tool_calls?.length&&!memeSent){
+            if(emptyRetries>=1)throw new FishError('DEEPSEEK_EMPTY_RESPONSE');
+            emptyRetries++;
+            trace.push({round,emptyResponseRetry:emptyRetries,finishReason:completion.finishReason});saveTrace();
+            const retryMessages:ChatMessage[]=[...roundContext,{role:'system',content:'上次响应没有正文和工具调用。请根据已有上下文给出自然回复，或通过原生工具接口完成当前动作。'},personaMessage];
+            const {requireTool:_required,...retryBase}=options,retryOptions={...retryBase,...(sendingAtClose?{requireTool:true}:{})};
+            answerInput=retryMessages;
+            completion=await traceModel(trace,saveTrace,modelPayload(this.cfg(),retryMessages,maxOutputTokens,retryOptions),round,onReservation=>this.model.complete(last.group,last.user,retryMessages,{...retryOptions,onReservation}),{emptyResponseRetry:emptyRetries});
+            if(!completion.text.trim()&&!completion.tool_calls?.length)throw new FishError('DEEPSEEK_EMPTY_RESPONSE');
+          }
           if(hasToolMarkup(completion.text)){
             if(!completion.tool_calls?.length){
               const tool=closing?offered[0]:tools.find(t=>completion.text.includes(t.function.name));
@@ -332,7 +393,7 @@ export class Bot {
             if(!completion.text.trim()){if(memeSent){traceState='completed';break;}throw new FishError('DEEPSEEK_EMPTY_RESPONSE');}
             try{privacy.text(completion.text);}catch(e){
               if(!isPromptNumberBlocked(e))throw e;
-              lastAction=toolFailure(e,'reply');feedback.record('reply',lastAction);
+              lastAction=numberRewriteFeedback(e,toolFailure(e,'reply'),completion.text);feedback.record('reply',lastAction);
               trace.push({round,tool:'reply',result:lastAction});messages.push({role:'system',content:JSON.stringify(lastAction)});saveTrace();continue;
             }
             await this.send(last,completion.text);traceState='completed';break;
@@ -350,13 +411,23 @@ export class Bot {
               const tool=offered.find(t=>t.function.name===call.function.name);
               if(!tool)throw new FishError('TOOL_NOT_ALLOWED');
               const args=toolArgs(call.function.arguments);
-              if(!args||typeof args!=='object'||Array.isArray(args))throw new FishError('INVALID_TOOL_ARGS');
+              if(!args||typeof args!=='object'||Array.isArray(args))throw toolArgumentError('arguments','请传入 JSON 参数对象。');
+              if(!isNurseryTool(call.function.name)&&hasNurseryToken(args))throw new FishError('NURSERY_TOKEN_DISCLOSURE');
               privacy.publication(call.function.name,args);
               if(call.function.name==='request_development'||call.function.name===activityChainStartTool.function.name){
+                if(call.function.name==='request_development'&&!devSources.length)throw new FishError('TOOL_NOT_ALLOWED');
+                if(!devSources.length&&Object.hasOwn(args,'discussion'))throw toolArgumentError('discussion','本轮前台任务链不接受 discussion，请用 steps 或 nextStep 安排动作。');
                 if(handedOff)throw new FishError('DEV_ALREADY_HANDED_OFF');
-                if(!Number.isSafeInteger(args.messageNumber)||typeof args.reply!=='string'||!args.reply.trim()||hasToolMarkup(args.reply))throw new FishError('INVALID_TOOL_ARGS');
-                const source=devSources[args.messageNumber-1];
-                if(!source)throw new FishError('DEV_SOURCE_INVALID');
+                const available=devSources.length?devSources:ownerSources;
+                const messageNumber=args.messageNumber===undefined&&available.length===1?1:args.messageNumber;
+                if(!Number.isSafeInteger(messageNumber))
+                  throw toolArgumentError('messageNumber','请从本轮主人原话中选一个整数编号；只有一条可选时可省略。');
+                if(typeof args.reply!=='string'||!args.reply.trim()||hasToolMarkup(args.reply))
+                  throw toolArgumentError('reply','请填写给主人的非空文本回复，正文不要包含工具调用标记。');
+                const source=available[messageNumber-1];
+                if(!source)throw new ProviderError('DEV_SOURCE_INVALID',{stage:call.function.name,field:'messageNumber',
+                  reason:available.length?'本轮只有 messageNumber 1'+(available.length>1?'～'+available.length:'')+' 可选，请改用合法序号。':
+                    '本轮没有可选的主人原话，请等新的主人消息。'});
                 const plan=call.function.name===activityChainStartTool.function.name?activityChainPlan(args):undefined;
                 const intent=plan?(plan.discussion?developmentIntent({brief:plan.discussion}):undefined):
                   developmentIntent({...args,taskId:args.taskId??source.taskRef});
@@ -364,10 +435,10 @@ export class Bot {
                 if(plan){
                   if(!this.activityChains)throw new FishError('ACTIVITY_CHAIN_NOT_ALLOWED');
                   chain=this.activityChains.prepare(source.source,last.user,source.self,source.text,plan.mode,plan.nextStep,
-                    {steps:plan.steps,needsDiscussion:!!plan.discussion});
+                    {steps:plan.steps,needsDiscussion:!!plan.discussion,allowDevelopment:devSources.length>0});
                   if(intent?.action==='send')intent.brief=chain.marker+'\n此环节只讨论并给出结论。后续操作由肥鱼的任务链处理。\n'+intent.brief;
                 }else if(args.followUp!==undefined){
-                  throw new FishError('INVALID_TOOL_ARGS');
+                  throw toolArgumentError('followUp','请移除 followUp，给 Neon小猫的追问直接写入 brief。');
                 }
                 const chainReceipt=chain?{chainId:chain.id,state:chain.state,readWith:'activity_chain_status'}:{};
                 if(chain&&!intent){
@@ -392,7 +463,8 @@ export class Bot {
                 }
                 if((result as {handedOff?:boolean}).handedOff!==false){handedOff=true;finished=true;}
               }else if(call.function.name==='development_status'){
-                if(!devSources.length||Object.keys(args).some(key=>key!=='taskId'))throw new FishError('INVALID_TOOL_ARGS');
+                if(!devSources.length||!privateMemory)throw new FishError('TOOL_NOT_ALLOWED');
+                validateToolArguments(tool,args);
                 result=developmentStatus(this.root,last.user,args.taskId);
               }else if(call.function.name==='activity_chain_status'||call.function.name==='activity_chain_cancel'){
                 if(!privateMemory||!this.activityChains||!conversationAllowed(this.cfg(),last.group))throw new FishError('CONVERSATION_NOT_ALLOWED');
@@ -400,7 +472,9 @@ export class Bot {
               }else if(handedOff){
                 result={skipped:true,reason:'开发需求已交给后台，后台将通知。'};
               }else if(call.function.name==='reply'){
-                if(typeof args.text!=='string'||Object.keys(args).some(k=>!(closing?['text']:['text','memory']).includes(k))||completion.tool_calls.length!==1)throw new FishError('INVALID_TOOL_ARGS');
+                validateToolArguments(tool,args);
+                if(typeof args.text!=='string')throw toolArgumentError('text','请输入文本字符串。');
+                if(completion.tool_calls.length!==1)throw toolArgumentError('reply','reply 请单独调用，先完成其他工具动作。');
                 if(imageOutcome?.created&&imageOutcome.deliveryStatus==='not_attempted'){
                   result={sent:false,pendingImage:imageOutcome.catalogId,next:'先用send_image发送已生成的图，再回复。'};
                   trace.push({tool:call.function.name,result});messages.push(turnContext.result(call.function.name,call.id,result,round));saveTrace();continue;
@@ -411,18 +485,21 @@ export class Bot {
                 if(memory&&!memory.ok)result={sent:false,memory};
                 else{if(args.text.trim())await this.send(last,args.text);result={sent:!!args.text.trim(),...(memory?{memory}:{})};finished=true;}
               }else if(call.function.name==='send_message'){
-                if(typeof args.text!=='string'||!args.text.trim()||Object.keys(args).some(key=>key!=='text'))throw new FishError('INVALID_TOOL_ARGS');
+                validateToolArguments(tool,args);
+                if(typeof args.text!=='string'||!args.text.trim())throw toolArgumentError('text','请输入非空 QQ 消息文本。');
                 await this.send(last,args.text);
                 result={sent:true,deliveryStatus:'confirmed'};
               }else if(call.function.name==='remember_images'){
-                if(!this.media||Object.keys(args).some(k=>k!=='images'))throw new FishError('INVALID_TOOL_ARGS');
+                if(!this.media)throw toolArgumentError('images','当前会话的图片记忆不可用。');
+                const unknown=Object.keys(args).find(key=>key!=='images');
+                if(unknown!==undefined)throw toolArgumentError(unknown,'remember_images 只接受 images 字段。');
                 const remembered=this.media.remember(last.group,args.images,mediaIds);result={images:remembered};classified=true;
                 for(const item of remembered){
                   const source=incoming.find(m=>m.id===item.id)!,owner=batch.find(m=>m.id===source.messageId)!;
                   this.memory.record({id:'media:'+owner.id+':'+item.id,conversation:last.group,actor:owner.user,sender:owner.sender,role:'user',text:JSON.stringify({imageId:item.id,description:item.description,animated:item.animated,meme:item.meme,tags:item.tags}),at:owner.at,source:'qq-image-observation'});
                 }
               }else if(call.function.name==='collect_meme'){
-                if(!this.imageClient)throw new FishError('INVALID_TOOL_ARGS');
+                if(!this.imageClient)throw toolArgumentError('imageId','当前会话的图片读取不可用，无法确认要收藏的图片。');
                 const collected=await shared.collectMemes(args,last,id=>visibleImages.has(id));
                 result=collected.result;
                 media=collected.parts??[];
@@ -431,32 +508,40 @@ export class Bot {
                 if(!this.media||!this.transport.meme)throw new FishError('QQ_MEME_TRANSPORT_UNAVAILABLE');
                 const ids=memeToolIds(args);
                 const delivered:Record<string,unknown>[]=[];
-                for(const id of ids){
-                  const prior=memeResults.get(id);if(prior){delivered.push({...prior,reused:true});continue;}
-                  let outcome:Record<string,unknown>={id,deliveryStatus:'not_attempted',retryScheduled:false};
+                for(const requestedId of ids){
+                  let id:string|undefined,outcome:Record<string,unknown>={id:requestedId,deliveryStatus:'not_attempted',retryScheduled:false};
                   try{
+                    id=this.media.resolve(last.group,requestedId,true);
+                    const prior=memeResults.get(id);if(prior){delivered.push({...prior,reused:true});continue;}
+                    outcome={...outcome,id};
                     const original=this.media.original(last.group,id);
                     if(!this.cfg().enabled||!conversationAllowed(this.cfg(),last.group))throw new FishError('QQ_DELIVERY_PAUSED');
                     outcome={...outcome,deliveryStatus:'unconfirmed'};memeResults.set(id,outcome);
                     trace.push({tool:'send_meme',phase:'submitted',id});saveTrace();
-                    await this.transport.meme(last,original);memeSent=true;outcome={id,sent:true,deliveryStatus:'confirmed'};this.media.sent(last.group,id);
-                    const item=this.media.describe(last.group,id);outcome={id,sent:true,deliveryStatus:'confirmed',animated:item.animated};
-                    this.memory.record({id:'meme:'+randomUUID(),conversation:last.group,actor:'DeepSeekFish',role:'assistant',text:'[发送表情包] '+item.description,at:Date.now(),source:'qq-meme-sent'});
+                    const delivery=await this.transport.meme(last,original),qqMessageId=delivery?.messageId;
+                    memeSent=true;outcome={id,sent:true,deliveryStatus:'confirmed',...(qqMessageId?{qqMessageId}:{})};
+                    if(qqMessageId)this.media.recordSentMessage(last.group,qqMessageId,id);
+                    this.media.sent(last.group,id);
+                    const item=this.media.describe(last.group,id);outcome={...outcome,ref:item.ref,animated:item.animated};
+                    this.memory.record({id:'meme:'+randomUUID(),conversation:last.group,actor:'DeepSeekFish',role:'assistant',
+                      text:'[发送表情包] '+item.description,at:Date.now(),source:'qq-meme-sent',nativeMessageId:qqMessageId});
                   }catch(e){
                     trace.push({tool:'send_meme',phase:'delivery_error',id,error:codeOf(e)});
                     outcome=outcome.sent?{...outcome,recordError:toolFailure(e,'record_sent_meme')}:{...outcome,...sendFailure(e,'send_meme',outcome.deliveryStatus==='not_attempted'?'before':'dispatch')};
                   }
-                  memeResults.set(id,outcome);delivered.push(outcome);
+                  if(id)memeResults.set(id,outcome);delivered.push(outcome);
                 }
                 result=args.ids?{images:delivered}:delivered[0];
               }else if(call.function.name==='send_image'){
-                if(!this.imageClient||typeof args.imageId!=='string'||Object.keys(args).some(k=>k!=='imageId'))throw new FishError('INVALID_TOOL_ARGS');
+                if(!this.imageClient)throw toolArgumentError('imageId','当前会话的图片发送服务不可用。');
+                validateToolArguments(tool,args);
+                if(typeof args.imageId!=='string')throw toolArgumentError('imageId','请填写 list_images 返回的图片 ID 字符串。');
                 this.controller.signal.throwIfAborted();
                 if(!this.cfg().enabled||!conversationAllowed(this.cfg(),last.group))throw new FishError('QQ_DELIVERY_PAUSED');
                 result=await sendLibraryImage(this.root,this.store,this.transport,this.imageClient,last,args.imageId,this.cfg().maxArtifactBytes,{signal:this.controller.signal,diagnostic:d=>{diagnostic=d;},guard:()=>{if(!this.cfg().enabled||!conversationAllowed(this.cfg(),last.group))throw new FishError('QQ_DELIVERY_PAUSED');}});
                 const outcome=result as Record<string,unknown>;
                 try{this.recordFile(last,outcome);}catch(e){outcome.recordError=toolFailure(e,'record_sent_image');diagnostic=errorDiagnostic(e);}
-                if(imageOutcome?.catalogId===args.imageId)imageOutcome={...imageOutcome,...outcome,next:undefined};
+                if(imageOutcome&&imageOutcome.catalogId===(outcome.catalogId??outcome.fileId))imageOutcome={...imageOutcome,...outcome,next:undefined};
               }else if(call.function.name==='generate_video'){
                 const plan=videoPlan(args);
                 for(const text of [plan.endText,...plan.scenes.map(scene=>scene.caption)])if(text)privacy.text(text);
@@ -477,14 +562,15 @@ export class Bot {
                 try{this.recordFile(last,outcome);}catch(e){Object.assign(outcome,{recordError:toolFailure(e,'record_sent_file')});diagnostic=errorDiagnostic(e);}
                 result=outcome;
               }else if(call.function.name==='send_file'){
-                if(typeof args.fileId!=='string'||Object.keys(args).some(k=>k!=='fileId'))throw new FishError('INVALID_TOOL_ARGS');
+                validateToolArguments(tool,args);
+                if(typeof args.fileId!=='string')throw toolArgumentError('fileId','请填写 list_files 返回的文件 ID 字符串。');
                 result=await sendCatalogFile(this.root,this.store,this.transport,this.files,last,args.fileId,'file',{signal:this.controller.signal,checkFilename:name=>privacy.text(name),diagnostic:d=>{diagnostic=d;},guard:()=>{if(!this.cfg().enabled||!conversationAllowed(this.cfg(),last.group))throw new FishError('QQ_DELIVERY_PAUSED');}});
                 try{this.recordFile(last,result as Record<string,unknown>);}catch(e){(result as Record<string,unknown>).recordError=toolFailure(e,'record_sent_file');diagnostic=errorDiagnostic(e);}
-                if(imageOutcome?.catalogId===args.fileId){
+                if(imageOutcome&&imageOutcome.catalogId===((result as Record<string,unknown>).catalogId??(result as Record<string,unknown>).fileId)){
                   const outcome:Record<string,unknown>={...imageOutcome,...result as Record<string,unknown>,next:undefined};imageOutcome=outcome;
                 }
               }else if(call.function.name==='read_qq_quote'){
-                if(Object.keys(args).some(key=>key!=='messageId'))throw new FishError('INVALID_TOOL_ARGS');
+                validateToolArguments(tool,args);
                 const messageId=args.messageId??(quotedMessageIds.length===1?quotedMessageIds[0]:undefined);
                 if(!messageId||!quotedMessageIds.includes(messageId))throw new FishError('QQ_QUOTE_NOT_IN_CURRENT_TURN');
                 result=await this.readQQQuote(last.group,messageId,voices,batch.map(message=>message.id));
@@ -498,7 +584,7 @@ export class Bot {
                   result=inspected.result;media=inspected.parts;diagnostic=inspected.diagnostic;
                 }
               }else if(call.function.name==='get_quota'){
-                if(Object.keys(args).length)throw new FishError('INVALID_TOOL_ARGS');
+                validateToolArguments(tool,args);
                 const quota=this.imageClient?await this.imageClient.status(last,this.controller.signal):qqResources(this.cfg(),this.ledger,last.group,last.user);
                 result=quota;
                 try{
@@ -511,21 +597,37 @@ export class Bot {
                 if((message!==undefined&&typeof message!=='string')||remark.length>this.cfg().maxChars||(drawing&&remark.length>180)||hasToolMarkup(remark))throw new FishError('INVALID_TOOL_REMARK');
                 if(drawing){
                   if(!this.imageClient||!this.cfg().images)throw new FishError('IMAGE_DISABLED');
-                  if(imageRequested){result={...imageOutcome,reused:true};}
-                  else{
-                  const {referenceIds,plan}=imageToolPlan(args);
-                  if(!said&&remark){privacy.text(remark);await this.send(last,remark);said=true;}
-                  imageRequested=true;imageAttempt=true;
-                  trace.push({tool:'generate_image',phase:'submitted',at:Date.now(),referenceIds});saveTrace();
-                  const image=await this.imageClient.generate(last,plan,this.cfg().codexTimeoutMs,this.controller.signal,referenceIds);
-                  trace.push({tool:'generate_image',phase:image.alreadyRequested?'existing':'generated',state:image.state,at:Date.now(),imageId:image.imageId});saveTrace();
-                  if(image.alreadyRequested){
-                    result={created:image.state==='completed',imageId:image.imageId,deliveryStatus:'unconfirmed',...JSON.parse(this.store.getMeta('qq-image-result:'+image.imageId)??'{}'),reused:true,state:image.state,...(image.error?{error:image.error}:{})};
+                  if(imageRequested){
+                    result={...imageOutcome,reused:true};
                   }else{
-                  result={created:true,deliveryStatus:'not_attempted',retryScheduled:false,imageId:image.imageId,catalogId:'generated-'+image.imageId,format:image.format,animated:image.animated,frames:image.frames,mock:image.mock,references:image.references,characterReference:image.characterReference,resources:image.resources};
-                  this.imageClient.verifiedImage(image.imageId,image.manifest,this.cfg().maxArtifactBytes);
-                  result={...result as Record<string,unknown>,conversation:last.group,manifest:image.manifest,next:{tool:'send_image',imageId:'generated-'+image.imageId}};
-                  }
+                    const {referenceIds,plan,referenceNotes}=imageToolPlan(args);
+                    const context=recentDrawingContext(recent,last);
+                    const blocked=library.missingReferences(last.group,last.user,referenceIds,last.text,plan,context);
+                    if(blocked){
+                      result=blocked;
+                    }else{
+                      if(!said&&remark){privacy.text(remark);await this.send(last,remark);said=true;}
+                      imageRequested=true;imageAttempt=true;
+                      trace.push({tool:'generate_image',phase:'submitted',at:Date.now(),referenceIds});saveTrace();
+                      const image=await this.imageClient.generate(last,plan,this.cfg().codexTimeoutMs,this.controller.signal,referenceIds,{context,referenceNotes});
+                      const details={codexNote:image.codexNote,attachedReferenceCount:image.attachedReferenceCount};
+                      if(image.ok===false&&image.error==='IMAGE_REFERENCE_REQUIRED'){
+                        imageRequested=false;imageAttempt=false;
+                        result=image;
+                      }else if(image.alreadyRequested){
+                        result={created:image.state==='completed',imageId:image.imageId,ref:image.ref,deliveryStatus:'unconfirmed',
+                          ...details,...JSON.parse(this.store.getMeta('qq-image-result:'+image.imageId)??'{}'),
+                          reused:true,state:image.state,...(image.error?{error:image.error}:{})};
+                      }else{
+                        this.imageClient.verifiedImage(image.imageId,image.manifest,this.cfg().maxArtifactBytes);
+                        result={created:true,deliveryStatus:'not_attempted',retryScheduled:false,imageId:image.imageId,ref:image.ref,
+                          catalogId:'generated-'+image.imageId,format:image.format,animated:image.animated,frames:image.frames,
+                          mock:image.mock,references:image.references,characterReference:image.characterReference,resources:image.resources,
+                          ...details,conversation:last.group,manifest:image.manifest,next:{tool:'send_image',imageId:'generated-'+image.imageId}};
+                      }
+                      trace.push({tool:'generate_image',phase:image.ok===false?'blocked':image.alreadyRequested?'existing':'generated',
+                        state:image.state,at:Date.now(),imageId:image.imageId});saveTrace();
+                    }
                   }
                 }else{
                   if(memoryIndexTools.some(entry=>entry.function.name===tool.function.name)&&(!privateMemory||!conversationAllowed(this.cfg(),last.group))){
@@ -544,7 +646,10 @@ export class Bot {
                   viewedIds.push(...action.viewedIds??[]);
                 }
               }
-            }catch(e){result={...(result&&typeof result==='object'?result:{}),...(['send_file','send_image','reply'].includes(call.function.name)&&!(result as any)?.delivered?sendFailure(e,call.function.name,'before'):toolFailure(e,call.function.name))};diagnostic=errorDiagnostic(e);}
+            }catch(e){
+              const failure=['send_file','send_image','reply'].includes(call.function.name)&&!(result as any)?.delivered?sendFailure(e,call.function.name,'before'):toolFailure(e,call.function.name);
+              result={...(result&&typeof result==='object'?result:{}),...numberRewriteFeedback(e,failure,turnRemark,call.function.arguments)};diagnostic=errorDiagnostic(e);
+            }
             trace.push({tool:call.function.name,callId:call.id,result,diagnostic,startedAt:toolStartedAt,finishedAt:Date.now(),images:media.filter(p=>p.type==='image_url').length});
             if(imageAttempt){
               imageOutcome=result as Record<string,unknown>;
@@ -577,11 +682,12 @@ export class Bot {
         }
       }catch(e){if((e as any)?.diagnostic?.deliveryStatus)feedback.record('reply',toolFailure(e,'reply'));traceState=(e as any)?.diagnostic?.deliveryStatus==='unconfirmed'?'unconfirmed':'failed';trace.push({error:codeOf(e),phase:'turn',diagnostic:errorDiagnostic(e),at:Date.now()});throw e;}finally{finishedAt=Date.now();saveTrace();}
       this.gate.record(last.group);this.store.audit('speech',last.group,reason);
-    }catch(e){this.store.audit('error',last.group,JSON.stringify(errorDiagnostic(e)));if(!spontaneous&&this.accepting&&this.cfg().enabled&&conversationAllowed(this.cfg(),last.group)&&!(e as any)?.diagnostic?.deliveryStatus)await this.send(last,e instanceof BudgetError?e.notice:'当前无法回答：'+codeOf(e));}
+    }catch(e){this.store.audit('error',last.group,JSON.stringify(redactNurserySecrets(errorDiagnostic(e))));if(!spontaneous&&this.accepting&&this.cfg().enabled&&conversationAllowed(this.cfg(),last.group)&&!(e as any)?.diagnostic?.deliveryStatus)await this.send(last,e instanceof BudgetError?e.notice:'当前无法回答：'+codeOf(e));}
     finally{if(lease)this.ledger.settle(lease);}
   }
   private async readQQQuote(conversation:string,messageId:string,voices:QQSpeakers,exclude:readonly string[]){
     const archive=this.memory.quotedMessage(conversation,messageId);
+    const indexed=this.media?.byMessage(conversation,messageId),images=indexed?.images??[];
     let native:Awaited<ReturnType<NonNullable<Transport['quotedContext']>>>;
     try{native=await this.transport.quotedContext?.(conversation,messageId);}
     catch(error){this.store.audit('qq-quote-context',conversation,JSON.stringify({stage:'read_anchored_history',messageId,error:errorDiagnostic(error)}));}
@@ -600,10 +706,13 @@ export class Bot {
         ...(entry.text.length>1200?{textTruncated:true}:{})};
     };
     const cards=this.forwards?.byMessage(conversation,messageId)??[];
-    return {messageId,target:target?describe(target):undefined,before:before.filter(entry=>!exclude.includes(entry.id)).map(describe),
+    const quoted=target?describe(target):undefined;
+    const mediaTarget=images.length?{...(quoted??{id:messageId,speakerLabel:qqSpeakerLabel(indexed?.sender,undefined,voices),text:'[图片]',textTruncated:undefined}),
+      ...(!native&&indexed?.sender==='DeepSeekFish'?{text:'[图片]'}:{}),images}:quoted;
+    return {messageId,target:mediaTarget,before:before.filter(entry=>!exclude.includes(entry.id)).map(describe),
       after:after.filter(entry=>!exclude.includes(entry.id)).map(describe),cards,
-      source:native?native.source??'qq_history':archive?'archive':cards.length?'forward_index':undefined,
-      ...(!target&&!cards.length?{status:'quoted_message_unavailable'}:{})};
+      source:native?native.source??'qq_history':archive?'archive':images.length?'media_index':cards.length?'forward_index':undefined,
+      ...(!mediaTarget&&!cards.length?{status:'quoted_message_unavailable'}:{})};
   }
   private async sendQuotedTranscript(message:Message,messageId:string){
     const self=(await this.transport.identity?.())?.userId;
@@ -652,13 +761,16 @@ export class Bot {
     const generated=typeof result.catalogId==='string'&&result.catalogId.startsWith('generated-'),fileId=result.fileId??result.catalogId;
     if(typeof fileId!=='string')return;
     const image=result.mode==='image'||generated&&result.mode!=='file',name=result.name??('生成图片.'+String(result.format??'png'));
-    const id='attachment:'+randomUUID(),text='[发送'+(image?'图片':'文件')+'] '+name+'（ID：'+fileId+'；QQ已确认送达）',at=Date.now();
-    this.memory.record({id,conversation:m.group,actor:'DeepSeekFish',replyTo:m.user,role:'assistant',text,at,source:'qq-file-sent'});
+    const qqMessageId=typeof result.qqMessageId==='string'?result.qqMessageId:undefined;
+    if(image&&qqMessageId&&fileId.startsWith('media-'))this.media?.recordSentMessage(m.group,qqMessageId,fileId);
+    const id='attachment:'+randomUUID(),text='[发送'+(image?'图片':'文件')+'] '+name+'（ID：'+fileId+(typeof result.ref==='string'?'；ref：'+result.ref:'')+'；QQ已确认送达）',at=Date.now();
+    this.memory.record({id,conversation:m.group,actor:'DeepSeekFish',replyTo:m.user,role:'assistant',text,at,source:'qq-file-sent',nativeMessageId:image?qqMessageId:undefined});
     this.store.db.prepare('INSERT OR IGNORE INTO messages(id,grp,usr,text,at,mentioned,event,reply_to) VALUES (?,?,?,?,?,?,?,?)').run(id,m.group,'DeepSeekFish',text,at,0,'ordinary',m.user);
   }
   private async send(m:Message,text:string,preserveText=false):Promise<void>{
     if(!this.cfg().enabled||!conversationAllowed(this.cfg(),m.group))throw new FishError('QQ_DELIVERY_PAUSED');
     if(hasToolMarkup(text))throw new FishError('DEEPSEEK_TOOL_PROTOCOL_INVALID');
+    if(redactNurserySecrets(text)!==text)throw new FishError('NURSERY_TOKEN_DISCLOSURE');
     const safe=redact(text),sent=preserveText?safe:safe.slice(0,this.cfg().maxChars);
     let receipt;
     try{receipt=await this.transport.send(m,sent);}
@@ -668,6 +780,7 @@ export class Bot {
     try{this.memory.record({id,conversation:m.group,actor:'DeepSeekFish',replyTo:m.user,role:'assistant',text:sent,at:Date.now(),nativeMessageId:receipt?.messageId});
     if(this.cfg().qqTransport==='onebot'){
       this.store.db.prepare('INSERT INTO messages(id,grp,usr,text,at,mentioned,event,reply_to) VALUES (?,?,?,?,?,?,?,?)').run(id,m.group,'DeepSeekFish',sent,Date.now(),0,'ordinary',m.user);
+      this.memory.syncMessages();
       this.store.prune(this.cfg().historyHours,this.cfg().windowSize);
     }}catch(e){this.store.audit('qq-send-record-error',m.group,JSON.stringify(errorDiagnostic(e)));}
   }
@@ -735,4 +848,13 @@ export class Bot {
     if(artifacts.length>3)this.store.audit('delivery-partial',m.group,'MORE_THAN_THREE_FILES_AVAILABLE_LOCALLY');
   }
   async stop():Promise<void>{this.accepting=false;this.controller.abort();for(const b of this.pending.values())clearTimeout(b.timer);this.pending.clear();await this.tasks.stop();await Promise.all(this.chains.values());await this.people?.close();await this.qzone?.close();this.transport.stop();}
+}
+
+function numberRewriteFeedback(error:unknown,receipt:Record<string,unknown>,output:string,rawArgs?:string){
+  if(!isPromptNumberBlocked(error))return receipt;
+  // A blocked tool has already passed argument parsing. Never copy its text into the receipt.
+  const args=rawArgs===undefined?undefined:toolArgs(rawArgs);
+  const outputs=[output,args?.text,args?.reply,args?.title,args?.content,args?.remark,args?.messageToQQ];
+  if(!outputs.some(text=>typeof text==='string'&&/^\s*\[20\d{2}-|\[说话人[：:]|\[(?:收件人|回复)\s*QQ/i.test(text)))return receipt;
+  return {...receipt,reason:String(receipt.reason??'')+' 不要输出历史记录中的 [时间]、[说话人：...]、[收件人 QQ ...]、[回复 QQ ...] 等元数据前缀，只输出自然回复正文。'};
 }

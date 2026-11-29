@@ -1,14 +1,51 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import fs from 'node:fs';
 import {ExplorationState} from '../src/exploration/state.js';
 import {MemoryIndex} from '../src/memory/index.js';
-import {MemoryJournal} from '../src/memory/journal.js';
+import {MemoryJournal,memoryDay,syncMemoryFromMessages} from '../src/memory/journal.js';
 import {toolFailure} from '../src/agent/tool-feedback.js';
 import {fixture} from './helpers.js';
 import {cacheGroupNames,groupName} from '../src/memory/group-names.js';
 import {writeCuriosity,readCuriosity,ensureCuriositySchema} from '../src/exploration/state.js';
 import {PromptNumberGuard} from '../src/agent/prompt-numbers.js';
 import type {ChatMessage} from '../src/types.js';
+
+test('window-only notifications inserted after FTS initialization are immediately searchable, readable and referenceable',()=>{
+ const owner='12345',conversation='private:'+owner,f=fixture({qqTransport:'onebot',privateUsers:[owner]});
+ try{
+  const journal=new MemoryJournal(f.root,f.store),index=new MemoryIndex(f.store,{cfg:f.cfg}),now=Date.parse('2026-11-27T12:00:00+08:00');
+  assert.deepEqual(index.search(owner,{query:'初始化关键词',kind:'chat'}).items,[]);
+  assert.ok(f.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_fts_memory_events'").get());
+  const insert=f.store.db.prepare('INSERT INTO messages(id,grp,usr,text,at,reply_to) VALUES (?,?,?,?,?,?)');
+  insert.run('worker-search',conversation,'DeepSeekFish','星海桥接通知：修复已完成。',now-1000,owner);
+  insert.run('worker-search','private:56789','DeepSeekFish','星海桥接通知：另一个私聊的内容。',now-1000,'56789');
+  const found=index.search(owner,{query:'星海桥接通知',kind:'chat'}).items;
+  assert.deepEqual(found.map(item=>item.id),['chat:worker-search']);assert.equal(found[0].actor,'DeepSeekFish');assert.equal(found[0].role,'assistant');
+  assert.equal(journal.read(conversation,{messageId:'worker-search'}).events[0].text,'星海桥接通知：修复已完成。');
+  assert.deepEqual(journal.recall(conversation,'回忆一下“星海桥接通知”').events.map(e=>e.id),['worker-search']);
+  insert.run('worker-read',conversation,'DeepSeekFish','读取入口应独立补齐这条通知。',now-900,owner);
+  assert.equal(index.read(owner,{id:'chat:worker-read'}).text,'读取入口应独立补齐这条通知。');
+  assert.throws(()=>index.read('56789',{id:'chat:worker-read'}),/MEMORY_REFERENCE_NOT_FOUND/);
+  insert.run('worker-reference',conversation,'DeepSeekFish','引用入口也应独立补齐通知。',now-800,owner);
+  const note={title:'桥接通知摘要',text:'把通知作为可回查的来源。',references:['chat:worker-reference']};
+  const saved=index.remember(owner,note,'chat:worker-search');assert.equal(saved.ok,true);assert.deepEqual(saved.references,note.references);
+  assert.equal(index.read(owner,{id:'chat:worker-reference'}).text,'引用入口也应独立补齐通知。');
+  assert.equal(index.remember(owner,note,'chat:worker-search').reused,true);
+  insert.run('worker-before-prune',conversation,'DeepSeekFish','星海桥接通知：滚动窗口之前归档。',now-2000,owner);
+  assert.equal(syncMemoryFromMessages(f.store),1);f.store.prune(24,1);
+  assert.equal(f.store.db.prepare('SELECT 1 FROM messages WHERE grp=? AND id=?').get(conversation,'worker-before-prune'),undefined);
+  assert.equal(index.read(owner,{id:'chat:worker-before-prune'}).text,'星海桥接通知：滚动窗口之前归档。');
+  assert.ok(index.search(owner,{query:'滚动窗口之前归档',kind:'chat'}).items.some(item=>item.id==='chat:worker-before-prune'));
+  assert.equal(syncMemoryFromMessages(f.store),0);assert.equal(journal.syncMessages(),0);
+  const folder=f.root+'/runtime/memory/days/'+memoryDay(now);
+  const rows=fs.readdirSync(folder).flatMap(file=>fs.readFileSync(folder+'/'+file,'utf8').trim().split('\n').map(line=>JSON.parse(line)));
+  assert.equal(rows.length,5);
+  for(const id of ['worker-search','worker-read','worker-reference','worker-before-prune'])assert.equal(rows.filter(row=>row.conversation===conversation&&row.id===id).length,1);
+  assert.equal(rows.find(row=>row.conversation===conversation&&row.id==='worker-search').source,'existing-chat-window');
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM memory_events').get()?.n,5);
+ }finally{f.cleanup();}
+});
 
 test('the local index backfills chat and exploration, updates with the archive, and scopes genuine evidence',()=>{
  const f=fixture({qqTransport:'onebot',privateUsers:['12345']});

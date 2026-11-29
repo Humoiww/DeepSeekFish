@@ -1,13 +1,13 @@
 import {projectTime,clockPrompt,modelTimeJson} from '../time.js';
 import {Affect} from '../affect.js';
 import {tiebaTextPosts} from '../search/tieba.js';
-import {toolFailure,toolArgs,UnreadFeedback,actionState} from '../agent/tool-feedback.js';
+import {toolFailure,toolArgs,withToolErrorHints,UnreadFeedback,actionState} from '../agent/tool-feedback.js';
 import { networkPricing,toCny } from '../budget/pricing.js';
 import fs from 'node:fs';
 import { configureQQ,qqStatus,readQQSettings } from '../qq/settings.js';
 import { ExplorationState } from '../exploration/state.js';
 import { randomBytes,randomUUID } from 'node:crypto';
-import { deepseekCredential,providerCredential,defaults,prepare,loadSecrets,loadConfig,validateConfig,type Config } from '../config.js';
+import { deepseekCredential,providerCredential,defaults,prepare,loadSecrets,loadConfig,validateConfig,type Config,type VisionMode } from '../config.js';
 import { safePath,writePrivate } from '../paths.js';
 import { Store,redact } from '../storage/db.js';
 import { Ledger,dayKey } from '../budget/ledger.js';
@@ -21,7 +21,7 @@ import { FishError,codeOf } from '../types.js';
 import { SessionWorkspace } from './workspace.js';
 import { WebModel,type WireMessage,type WebTool } from './model.js';
 import { webPrompt,promptSystems } from '../prompts.js';
-import { personalityPrompt,personaSettings,savePersona } from '../character.js';
+import { personalityPrompt,personaSettings,savePersona,codexPromptDefaults } from '../character.js';
 import { promptSnapshots } from '../prompt-record.js';
 import { WebImages,requestsImage } from './images.js';
 import type { ImageRunner } from '../image/codex-smoke.js';
@@ -35,6 +35,7 @@ import {activityChainActive,interruptActivityChains} from '../qq/activity-chain.
 import {developmentDashboard,developmentRecord,readAgyQuota,requestAgyQuotaRefresh,requestDevelopmentInterrupt,requestConversationReset} from '../development/bridge-view.js';
 import {DeepSeekBalance} from './deepseek-balance.js';
 import {OpenCodeQuota} from './opencode-quota.js';
+import {bilibiliVideoPanel} from './bilibili-video.js';
 import {boundDevelopmentOwner} from '../development/intake.js';
 import { modelPayload,RoutedChatModel } from '../agent/model.js';
 import {ConnectionProfiles,liveModelConfig} from '../provider/connections.js';
@@ -47,8 +48,10 @@ import {tiebaTarget} from '../search/tieba.js';
 import {tiebaSectionSettings,saveTiebaSectionSettings} from '../tieba/section-settings.js';
 import { dailyStatus } from '../qq/daily-qzone.js';
 import { newsStatus } from '../qq/daily-news.js';
+import {MediaGallery} from './media.js';
+import {codexVisionInstructions,createVisionInspector,runCodexVision,type VisionRunner} from '../image/codex-vision.js';
 
-type Settings={model:string;maxOutputTokens:number;dailyCny:number;groupDailyCny:number;search:boolean;codexQueue:boolean;groupChatSearch:boolean;curiosityPublicSearch:boolean;curiosityAutoSummary:boolean};
+type Settings={model:string;maxOutputTokens:number;dailyCny:number;groupDailyCny:number;search:boolean;codexQueue:boolean;groupChatSearch:boolean;curiosityPublicSearch:boolean;curiosityAutoSummary:boolean;visionMode:VisionMode};
 type Session={id:string;title:string;created:number;updated:number};
 type Turn={id:string;sid:string;user:string;answer:string;trace:string;context:string;state:string;created:number};
 export type WebEvent={type:string;[key:string]:unknown};
@@ -158,6 +161,7 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
   }
   const affect=new Affect(budgetStore);
   const activity=new ActivityHistory(root,store,budgetStore);
+  const mediaGallery=new MediaGallery(root,store,budgetStore);
   const corpus=new Corpus(budgetStore,()=>privateQQNumbers({...loadConfig(root),...readQQSettings(root)}));
   const corpusQueue=(data:any)=>{
     const annotate=(item:any)=>{const reply=corpusTiebaReply(item);return {...item,...(reply?{corpusLike:{sourceKey:reply.source_key,liked:corpus.liked(reply.source_key)}}:{})};};
@@ -201,7 +205,7 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
     memory.record({id:t.id+':user',conversation:'web:'+t.sid,actor:'webui-local',role:'user',text:t.user,at:t.created,source:'existing-web-chat'});
     if(t.state==='completed')memory.record({id:t.id+':assistant',conversation:'web:'+t.sid,actor:'DeepSeekFish',role:'assistant',text:t.answer,at:t.created,source:'existing-web-chat'});
   }
-  let settings:Settings={model:'deepseek-flash',maxOutputTokens:1024,dailyCny:loadConfig(root).dailyCny,groupDailyCny:loadConfig(root).groupDailyCny,search:false,codexQueue:false,groupChatSearch:loadConfig(root).groupChatSearch,curiosityPublicSearch:loadConfig(root).curiosityPublicSearch,curiosityAutoSummary:loadConfig(root).curiosityAutoSummary,...JSON.parse(store.getMeta('web-settings')??'{}')};
+  let settings:Settings={model:'deepseek-flash',maxOutputTokens:1024,dailyCny:loadConfig(root).dailyCny,groupDailyCny:loadConfig(root).groupDailyCny,search:false,codexQueue:false,groupChatSearch:loadConfig(root).groupChatSearch,curiosityPublicSearch:loadConfig(root).curiosityPublicSearch,curiosityAutoSummary:loadConfig(root).curiosityAutoSummary,visionMode:loadConfig(root).visionMode,...JSON.parse(store.getMeta('web-settings')??'{}')};
   const codexImageOnly=process.env.FISH_CODEX_IMAGE_ONLY==='1';
   if(codexImageOnly)settings.codexQueue=false;
   const balance=new DeepSeekBalance(()=>deepseekCredential(root),mock||/^(1|true)$/i.test(process.env.DEEPSEEK_MOCK??''),http);
@@ -211,18 +215,23 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
     const {codexQueue,...common}=settings;
     const base=loadConfig(root);
     const inherited=base.provider==='deepseek'?common:{...common,model:base.model,maxOutputTokens:base.maxOutputTokens};
-    return liveModelConfig(validateConfig({...defaults,...base,...inherited,...Object.fromEntries(Object.entries(JSON.parse(budgetStore.getMeta('settings')??'{}')).filter(([k])=>['search','dailyCny','groupDailyCny','groupChatSearch','curiosityPublicSearch','curiosityAutoSummary'].includes(k))),codex:codexQueue,
+    return liveModelConfig(validateConfig({...defaults,...base,...inherited,...Object.fromEntries(Object.entries(JSON.parse(budgetStore.getMeta('settings')??'{}')).filter(([k])=>['search','dailyCny','groupDailyCny','groupChatSearch','curiosityPublicSearch','curiosityAutoSummary','visionMode'].includes(k))),codex:codexQueue,
       groups:sessions().map(s=>'web:'+s.id),admins:['webui-local']}),budgetStore);
   };
   const credential=()=>{const config=cfg();return providerCredential(root,config.provider,config.keySlot);};
   const missingKey=()=>new FishError(cfg().provider==='opencode_go'?'OPENCODE_KEY_MISSING':'DEEPSEEK_KEY_MISSING');
   const ledger=new Ledger(budgetStore,cfg);
-  const catalog=new OpenCodeCatalog(root,mock,http),provider=new RoutedChatModel(root,cfg,ledger,catalog,http);
+  const quota=new CodexQuotaMonitor(store,mock,quotaReader??new AppServerQuotaReader(root));
+  const vision=createVisionInspector(root,budgetStore,(images,context)=>{
+    const sharedRunner=imageRunner as (ImageRunner&Partial<VisionRunner>)|undefined;
+    return runCodexVision(root,budgetStore,images,{cfg:cfg(),signal:context.signal,hint:context.hint,mock,quota,
+      runner:typeof sharedRunner?.inspectImages==='function'?sharedRunner as VisionRunner:undefined});
+  });
+  const catalog=new OpenCodeCatalog(root,mock,http),provider=new RoutedChatModel(root,cfg,ledger,catalog,http,vision);
   const connection=new ConnectionProfiles(root,budgetStore,cfg);
   const model=new WebModel(credential,cfg,ledger,mock,http,provider);
   const search=new SearchService(mock?new MockSearchProvider():new DeepSeekSearchProvider(()=>deepseekCredential(root),cfg,http),ledger,cfg);
   const tasks=new Tasks(root,store,ledger,cfg,mock?new MockTaskRunner():new AppServerRunner(root));
-  const quota=new CodexQuotaMonitor(store,mock,quotaReader??new AppServerQuotaReader(root));
   const images=new WebImages(root,store,ledger,cfg,mock,quota,imageRunner);
   let qqBroker:Awaited<ReturnType<typeof startQQImageBroker>>|undefined;
   const tokenFile=safePath(root,'runtime/data/webui-admin-token');
@@ -247,13 +256,13 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
   function configure(input:Record<string,unknown>){
     if(codexImageOnly&&input?.codexQueue===true)throw new FishError('CODEX_IMAGE_ONLY');
     const connectionFields=['apiKey','apiKeyProvider','apiKeySlot','provider','model','maxOutputTokens','keySlot','disableThinking','usdToCny','activePresetId'];
-    const commonFields=['dailyCny','groupDailyCny','search','codexQueue','groupChatSearch','curiosityPublicSearch','curiosityAutoSummary'] as const;
+    const commonFields=['dailyCny','groupDailyCny','search','codexQueue','groupChatSearch','curiosityPublicSearch','curiosityAutoSummary','visionMode'] as const;
     if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!connectionFields.includes(k)&&!commonFields.some(field=>field===k)))throw new FishError('INVALID_WEB_SETTINGS');
     const current=cfg(),next={...settings,dailyCny:current.dailyCny,groupDailyCny:current.groupDailyCny,
-      groupChatSearch:current.groupChatSearch,curiosityPublicSearch:current.curiosityPublicSearch,curiosityAutoSummary:current.curiosityAutoSummary};
+      groupChatSearch:current.groupChatSearch,curiosityPublicSearch:current.curiosityPublicSearch,curiosityAutoSummary:current.curiosityAutoSummary,visionMode:current.visionMode};
     for(const field of commonFields)if(field in input)(next as any)[field]=input[field];
     if(![next.dailyCny,next.groupDailyCny].every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&Number.isSafeInteger(Math.round(n*1e9)))||
-      typeof next.search!=='boolean'||typeof next.codexQueue!=='boolean'||
+      typeof next.search!=='boolean'||typeof next.codexQueue!=='boolean'||!['codex','native'].includes(next.visionMode)||
       ['groupChatSearch','curiosityPublicSearch','curiosityAutoSummary'].some(field=>typeof next[field as keyof Settings]!=='boolean'))throw new FishError('INVALID_WEB_SETTINGS');
     budgetStore.transaction(()=>{
       if(connectionFields.some(field=>field in input))connection.configure(input);
@@ -271,7 +280,7 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
       ...openCodeQuota.status(goKey)};
     return {app:'DeepSeekFish',mock,credentialPresent:!!credential(),providers,opencodeQuota,codexImageOnly,
     settings:{...settings,provider:config.provider,model:config.model,maxOutputTokens:config.maxOutputTokens,keySlot:config.keySlot??config.provider,
-      disableThinking:config.disableThinking,
+      disableThinking:config.disableThinking,visionMode:config.visionMode,
       usdToCny:config.usdToCny,connectionPresets:config.connectionPresets,activePresetId:config.activePresetId,search:config.search,
       dailyCny:config.dailyCny,groupDailyCny:config.groupDailyCny,groupChatSearch:config.groupChatSearch,curiosityPublicSearch:config.curiosityPublicSearch,
       curiosityAutoSummary:config.curiosityAutoSummary},
@@ -391,8 +400,9 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
           try{
             if(!offered.some(t=>t.function.name===c.function.name))throw new FishError('TOOL_NOT_ALLOWED');
             const args=toolArgs(c.function.arguments);
-            result=await execute(s,c.function.name,args,joined);
-            record({name:c.function.name,state:actionState(result),round,callId:c.id,args:toolArgs(c.function.arguments),result:redact(JSON.stringify(result))});
+            const value=await execute(s,c.function.name,args,joined);
+            result=withToolErrorHints(value);
+            record({name:c.function.name,state:actionState(value),round,callId:c.id,args:toolArgs(c.function.arguments),result:redact(JSON.stringify(result))});
           }catch(e){result=toolFailure(e,c.function.name);record({name:c.function.name,state:'failed',round,callId:c.id,args:c.function.arguments,result:JSON.stringify(result),diagnostic:errorDiagnostic(e)});}
           feedback.record(c.function.name,result);current.push({role:'tool',tool_call_id:c.id,content:['get_knowledge','update_knowledge'].includes(c.function.name)?modelTimeJson(result):redact(modelTimeJson(result)).slice(0,18000)});
         }
@@ -415,10 +425,12 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
   async function close(){accepting=false;openCodeQuota.close();await qqBroker?.close();for(const c of active.values())c.abort();await tasks.stop();
     while(active.size)await new Promise(resolve=>setTimeout(resolve,10));await quota.close();store.close();budgetStore.close();}
   return {root,mock,token,
+    mediaList:(params:URLSearchParams)=>mediaGallery.list(params),mediaFile:(kind:unknown,id:unknown,preview=false)=>mediaGallery.file(kind,id,preview),
     corpus: (params:Record<string,unknown>)=>corpus.list(params),corpusSettings:(input:unknown)=>corpus.configure(input),corpusExtract:(input:unknown)=>corpus.requestExtraction(input),
     corpusCreate:(input:unknown)=>corpus.save(input,{human:true,origin:'webui'}),corpusUpdate:(input:unknown)=>corpus.update(input),
     corpusStatus:(input:unknown)=>corpus.setStatus(input),corpusDelete:(input:unknown)=>corpus.delete(input),
     corpusLikes:(params:Record<string,unknown>)=>corpus.likes(params),corpusToggleLike,corpusDeleteLikes:(input:unknown)=>corpus.deleteLikes(input),corpusQueue,
+    bilibiliVideo:bilibiliVideoPanel(budgetStore,()=>exploration.settings().owner,mock,publicReader),
     exploration,tieba,tiebaAttempt:()=>tiebaDismissals.attempt(tiebaAttempt()),
     tiebaStatus:async()=>tiebaDismissals.status(await tieba.status(),tiebaAttempt()),
     tiebaStatusView:(value:any)=>tiebaDismissals.status(value,tiebaAttempt()),
@@ -457,8 +469,8 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
       return {...result,explorationRequested:runId!==undefined&&exploration.cancel(runId).requested===true,
         developmentRequested:input.runId===undefined?requestDevelopmentInterrupt(root,owner):[]};
     },
-    persona:()=>personaSettings(root),savePersona:(input:unknown)=>savePersona(root,input),
-    prompts:()=>({systems:promptSystems(root),knowledge:knowledgeSnapshot(root),latest:promptSnapshots(budgetStore)}),
+    persona:()=>({...personaSettings(root),codexDefaults:codexPromptDefaults}),savePersona:(input:unknown)=>savePersona(root,input),
+    prompts:()=>({systems:promptSystems(root),codexVision:codexVisionInstructions(root),knowledge:knowledgeSnapshot(root),latest:promptSnapshots(budgetStore)}),
     sessions,session,createSession,detail,configure,status,chat,tasks,recover,close,
     saveConnectionPreset:(input:Record<string,unknown>)=>{budgetStore.transaction(()=>connection.save(input));return status();},
     deleteConnectionPreset:(input:Record<string,unknown>)=>{budgetStore.transaction(()=>connection.delete(input));return status();},

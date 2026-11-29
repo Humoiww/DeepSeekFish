@@ -44,11 +44,11 @@ export function boundDevelopmentOwner(root:string){
 export const developmentTool:ModelTool={type:'function',function:{
  name:'request_development',description:'找 Neon小猫提开发需求、改代码、修 Bug、加功能、查源码、确认方案或追问和提醒，只用此工具。多条改动点也合在同一次调用里，不能建活动任务链。同一主人的后续追问或提醒再次调用，后台会接上 Neon 的主会话。reply 是你本轮给主人的回复。',
  parameters:{type:'object',properties:{
-  messageNumber:{type:'integer',minimum:1,description:'developmentMessages 中本轮主人原话的编号。'},
+  messageNumber:{type:'integer',minimum:1,description:'developmentMessages 中本轮主人原话的编号；仅有一条时可省略。'},
   action:{type:'string',enum:['send','cancel'],description:'默认发消息。主人要停止当前工作时用 cancel。'},
   brief:{type:'string',description:'你想对 Neon小猫说的话，用你平时的语气。'},
   reply:{type:'string',description:'你给主人的简短自然回复。'}
- },required:['messageNumber','reply'],additionalProperties:false}
+ },required:['reply'],additionalProperties:false}
 }};
 
 export const chainDiscussionTool:ModelTool={type:'function',function:{
@@ -72,7 +72,9 @@ export function developmentIntent(value:unknown):DevelopmentIntent{
  }
  const id=typeof args.taskId==='string'&&taskId.test(args.taskId)?args.taskId.toLowerCase():undefined;
  if(args.action==='cancel')return {action:'cancel',taskId:id};
- if(typeof args.brief!=='string'||!args.brief.trim())throw new FishError('DEV_BRIEF_REQUIRED');
+ if(typeof args.brief!=='string'||!args.brief.trim())throw new ProviderError('DEV_BRIEF_REQUIRED',{
+  field:'brief',reason:'请填写非空 brief 说明要交给 Neon小猫 的需求或追问。',
+ });
  const brief=args.brief.trim(),goal=typeof args.goal==='string'&&args.goal.trim()?args.goal.trim():brief;
  const criteria=Array.isArray(args.criteria)?args.criteria.filter((item):item is string=>typeof item==='string'&&!!item.trim()).map(item=>item.trim()):[];
  return {action:'send',goal,criteria,brief};
@@ -97,7 +99,9 @@ export function developmentStatus(root:string,owner:string,id?:unknown){
 
 /** Save the plan before replying. Unreleased plans can be recovered after a restart. */
 export async function developmentHandoff(root:string,source:string,intent:DevelopmentIntent,reply:()=>Promise<void>,signal:AbortSignal){
- if(!/^[0-9a-f]{64}$/.test(source))throw new FishError('DEV_SOURCE_INVALID');
+ if(!/^[0-9a-f]{64}$/.test(source))throw new ProviderError('DEV_SOURCE_INVALID',{
+  field:'source',reason:'后台未取得有效的主人原话来源，尚未移交需求。',
+ });
  const inbox=path.join(root,inboxPath),receipt=path.join(inbox,source);
  for(let attempt=0;!fs.existsSync(receipt)&&attempt<10;attempt++)await delay(100,undefined,{signal});
  signal.throwIfAborted();

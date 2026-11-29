@@ -58,12 +58,13 @@ test('DeepSeek plan reaches the code runner, original self intent survives rewri
     bytes=await png(w.f.root);const dir=makeDir(w.f.root,'runtime/character');fs.writeFileSync(path.join(dir,'whalechan-reference.png'),bytes);
     const s=w.app.createSession();await w.app.chat(s.id,'画一张你自己的图，穿原来的服饰','chat',signal(),()=>{});
     assertPersonaLayout(w.f.root,payload.messages);
+    assert.match(payload.messages[0].content,/鳞片发夹/);
     const snapshots=w.app.prompts().latest;
     assert.deepEqual(snapshots.portrait.request.messages,payload.messages);
     assert.equal(snapshots.web,null);
     assert.equal(snapshots.image,null);
     assert.equal(runnerCalls,1);assert.equal(payload.tools.length,1);assert.equal(payload.tools[0].function.name,'generate_image');
-    assert.match(seenPrompt,/窗边喝茶/);assert.match(seenPrompt,/用户原始要求：画一张你自己的图/);assert.match(seenPrompt,/鲸鳍耳/);
+    assert.match(seenPrompt,/窗边喝茶/);assert.match(seenPrompt,/用户原始要求：画一张你自己的图/);assert.match(seenPrompt,/鲸鳍耳/);assert.match(seenPrompt,/深蓝连帽卫衣/);
     assert.ok(seenReference.endsWith('/character-reference.png'));assert.equal(fs.existsSync(seenReference),false);
     const turn=w.app.detail(s.id).turns[0];assert.equal(turn.state,'completed');assert.equal(turn.images[0].mock,false);
     assert.deepEqual(w.app.image(s.id,turn.images[0].id),bytes);assert.equal(w.f.ledger.value('image'),1);assert.equal(w.f.ledger.value('codex'),1);

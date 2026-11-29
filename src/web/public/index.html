@@ -1,7 +1,8 @@
 <!doctype html>
 <html lang="zh-CN" data-appearance="glass">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="light"><title>DeepSeekFish · 本地助手</title><link rel="icon" href="/fish.svg" type="image/svg+xml"><script src="/appearance.js"></script><link rel="stylesheet" href="/web.css?v=tieba-issues-2"><script type="module" src="/web.js?asset=portrait-motion"></script><script src="/web.js?v=neon" defer></script><script src="/neon.js?v=conversation" defer></script><script src="/corpus.js?v=1" defer></script><script src="/activity.js?v=neon" defer></script><script src="/exploration.js?v=tieba-patrol-1" defer></script><script src="/tieba.js?v=tieba-issues-2" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="light"><title>DeepSeekFish · 本地助手</title><link rel="icon" href="/fish.svg" type="image/svg+xml"><script src="/appearance.js"></script><link rel="stylesheet" href="/web.css?v=bilibili-video-1"><script type="module" src="/web.js?asset=portrait-motion"></script><script src="/web.js?v=neon" defer></script><script src="/neon.js?v=conversation" defer></script><script src="/corpus.js?v=1" defer></script><script src="/media.js?v=1" defer></script><script src="/activity.js?v=neon" defer></script><script src="/exploration.js?v=tieba-patrol-1" defer></script><script src="/tieba.js?v=tieba-issues-2" defer></script></head>
 <body>
+<script src="/bilibili.js?v=7" defer></script>
 <div class="app-shell">
   <!-- Mobile app-shell is a stacking context; keep its backdrop beside the drawers. -->
   <button id="drawer-backdrop" class="drawer-backdrop" type="button" aria-label="关闭侧栏" hidden></button>
@@ -15,7 +16,9 @@
       <nav id="sidebar-features" aria-label="工作台功能">
         <div class="sidebar-feature"><button id="qq-button" class="sidebar-action"><span>◉</span> QQ 对话 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 QQ 对话" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="tieba-button" class="sidebar-action"><span>☷</span> 贴吧账号 <small id="tieba-attention" hidden>待处理</small><span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 贴吧账号" title="拖动排序，也可使用方向键">⠿</button></div>
+        <div class="sidebar-feature"><button id="bilibili-button" type="button" class="sidebar-action"><span aria-hidden="true">▷</span> B 站账号 <span class="arrow" aria-hidden="true">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 B 站账号" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="corpus-button" class="sidebar-action"><span>✦</span> 语料库 <small id="corpus-pending" hidden>待审 0</small><span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 语料库" title="拖动排序，也可使用方向键">⠿</button></div>
+        <div class="sidebar-feature"><button id="media-button" class="sidebar-action"><span>▣</span> 图库与表情包 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 图库与表情包" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="exploration-button" class="sidebar-action"><span>♧</span> 自主探索 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 自主探索" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="activity-button" class="sidebar-action"><span>≡</span> 活动记录 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 活动记录" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="neon-button" class="sidebar-action"><span>⌘</span> Neon / Codex <small id="neon-badge" hidden>运行中</small><span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 Neon / Codex" title="拖动排序，也可使用方向键">⠿</button></div>
@@ -114,18 +117,24 @@
   <p class="dialog-description">人格按下列顺序组合，保存后各渠道在下一轮读取。</p>
   <p id="persona-loading" role="status" hidden>正在加载人格与提示词…</p>
   <p id="persona-error" class="form-error" role="alert"></p><button id="persona-retry" type="button" class="quiet-button" hidden>重新加载</button>
-  <div class="persona-tabs"><button id="persona-edit-tab" type="button" aria-pressed="true">分块编辑人格</button><button id="persona-view-tab" type="button" aria-pressed="false">查看完整提示词</button></div>
+  <div class="persona-tabs"><button id="persona-edit-tab" type="button" aria-pressed="true" aria-controls="persona-editor">分块编辑人格</button><button id="persona-view-tab" type="button" aria-pressed="false" aria-controls="persona-viewer">查看完整提示词</button><button id="persona-codex-tab" type="button" aria-pressed="false" aria-controls="persona-codex">Codex 提示词</button></div>
   <section id="persona-editor"><div id="persona-blocks"></div><button id="persona-add" class="quiet-button" type="button">＋ 添加一块</button>
     <details class="persona-appearance"><summary>外观描述</summary><label>外观文字<textarea id="persona-appearance" rows="5" maxlength="4000"></textarea><small>只修改文字，设定图仍使用已有图片。</small></label></details>
     <details class="persona-appearance"><summary>发言与内心独白示例</summary><label>口吻示例<textarea id="persona-voice-examples" rows="5" maxlength="4000"></textarea><small>可填 2～4 条肥鱼平常说的短句或内心独白。留空则不注入，保存后各渠道在下一轮生效。</small></label></details>
   </section>
   <section id="persona-viewer" hidden>
-    <label>提示词入口<select id="prompt-channel"><option value="qq">QQ 对话</option><option value="web">网页聊天 / 受限助手</option><option value="image">网页生图规划</option><option value="portrait">网页生图规划 · 自拍</option><option value="daily">每日 QQ 空间动态</option><option value="news">每日新闻私聊</option><option value="memory">后台记忆回顾</option><option value="curiosity">会话好奇心整理</option><option value="exploration">自主探索</option></select></label>
+    <label>提示词入口<select id="prompt-channel"><option value="qq">QQ 对话</option><option value="web">网页聊天 / 受限助手</option><option value="image">网页生图规划</option><option value="portrait">网页生图规划 · 自拍</option><option value="daily">每日 QQ 空间动态</option><option value="news">每日新闻私聊</option><option value="memory">后台记忆回顾</option><option value="curiosity">会话好奇心整理</option><option value="exploration">自主探索</option><option value="codexVision">Codex 识图</option></select></label>
     <p id="prompt-info" class="dialog-description"></p>
-    <label>已保存的静态开头与末尾人格<textarea id="prompt-system" readonly rows="12"></textarea></label>
+    <label><span id="prompt-system-label">已保存的静态开头与末尾人格</span><textarea id="prompt-system" readonly rows="12"></textarea></label>
     <div class="persona-tabs"><button id="prompt-refresh" type="button">刷新实际记录</button><button id="prompt-copy" type="button">复制系统提示词</button></div>
-    <details><summary>最近一次实际请求：上下文、工具定义和调用参数</summary><p id="prompt-record-info" class="dialog-description"></p><textarea id="prompt-record" readonly rows="18" aria-label="最近一次实际模型请求"></textarea><button id="prompt-record-copy" type="button" class="quiet-button">复制完整请求</button></details>
-    <small>记录可能属于保存前的上一轮；下一条消息才会采用新的人格。图片显示附件标记，凭据不展示。</small>
+    <div id="prompt-history"><details><summary>最近一次实际请求：上下文、工具定义和调用参数</summary><p id="prompt-record-info" class="dialog-description"></p><textarea id="prompt-record" readonly rows="18" aria-label="最近一次实际模型请求"></textarea><button id="prompt-record-copy" type="button" class="quiet-button">复制完整请求</button></details>
+      <small>记录可能属于保存前的上一轮；下一条消息才会采用新的人格。图片显示附件标记，凭据不展示。</small></div>
+  </section>
+  <section id="persona-codex" hidden>
+    <label>Codex 识图提示词<textarea id="persona-codex-vision" rows="10" maxlength="4000"></textarea><small>保存后立即生效，修改会自动跳过旧版识图缓存；只读安全底线与 JSON 格式由程序自动附带。</small></label>
+    <button id="persona-codex-reset-vision" class="quiet-button" type="button">恢复默认识图提示词</button>
+    <label>Codex 生图身份参考提示词<textarea id="persona-codex-image" rows="5" maxlength="4000"></textarea></label>
+    <button id="persona-codex-reset-image" class="quiet-button" type="button">恢复默认生图提示词</button>
   </section>
   <p id="persona-saved" role="status"></p>
   <div class="dialog-footer"><button type="button" class="quiet-button" data-close="persona-dialog">关闭</button><button id="persona-save" type="submit" class="primary-button">保存人格</button></div>
@@ -162,7 +171,8 @@
     <label>API Provider<select id="api-provider"><option value="deepseek">DeepSeek（默认）</option><option value="opencode_go">OpenCode Go</option></select></label>
     <label>密钥槽<input id="api-key-slot" maxlength="48" spellcheck="false" list="provider-key-slots"><datalist id="provider-key-slots"></datalist><small>自定义槽名可为预设保存独立密钥。</small></label>
   </div>
-  <label><span id="api-key-label">DeepSeek API Key</span> <span id="key-state">尚未配置</span><input id="api-key" name="apiKey" type="password" maxlength="512" placeholder="留空保留已有密钥" autocomplete="off" spellcheck="false"><small>密钥只存于服务器。搜索、抓取和视觉回落使用默认 DeepSeek 密钥。</small></label>
+  <label><span id="api-key-label">DeepSeek API Key</span> <span id="key-state">尚未配置</span><input id="api-key" name="apiKey" type="password" maxlength="512" placeholder="留空保留已有密钥" autocomplete="off" spellcheck="false"><small>密钥只存于服务器。默认由 Codex CLI 识图，异常自动回落；搜索、抓取和 DeepSeek 视觉回落使用默认 DeepSeek 密钥。</small></label>
+  <label>识图引擎<select id="vision-mode"><option value="codex">Codex CLI（GPT 小姐识图，默认；异常自动回落）</option><option value="native">主模型原生 / DeepSeek 视觉回落</option></select></label>
   <button class="quiet-button" id="save-api-key" type="button">单独保存密钥</button>
   <label id="deepseek-model-field">模型<input id="model" name="model" value="deepseek-flash" maxlength="80" required spellcheck="false"><small>DeepSeek 官方接口 · 非思考模式</small></label>
   <div id="opencode-model-field" hidden>
@@ -243,6 +253,23 @@
   </div>
 </dialog>
 
+<dialog id="media-dialog" aria-labelledby="media-title">
+ <header class="dialog-heading"><div><span class="eyebrow">MEDIA LIBRARY</span><h2 id="media-title">图库与表情包</h2></div><button type="button" id="media-refresh" class="quiet-button">刷新</button><button type="button" class="icon-button" data-close="media-dialog" aria-label="关闭图库与表情包">×</button></header>
+ <nav class="media-tabs" role="tablist" aria-label="图库分类"><button type="button" id="media-tab-media" role="tab" data-media-tab="media" aria-selected="true" aria-controls="media-body">QQ 存图与表情包</button><button type="button" id="media-tab-generated" role="tab" data-media-tab="generated" aria-selected="false" aria-controls="media-body" tabindex="-1">生成图</button><button type="button" id="media-tab-character" role="tab" data-media-tab="character" aria-selected="false" aria-controls="media-body" tabindex="-1">设定图</button></nav>
+ <div class="media-filters">
+  <label class="media-search">搜索<input id="media-query" type="search" maxlength="120" placeholder="描述、标签、图片 ID 或来源"></label>
+  <label>类型<select id="media-filter"><option value="all">全部</option><option value="meme">表情包</option><option value="image">普通图片</option><option value="web">网页下载</option><option value="collected">图库收藏</option><option value="received">QQ 收到</option><option value="broken">文件异常</option></select></label>
+  <label>会话<select id="media-conversation"><option value="">全部会话</option></select></label>
+  <label>排序<select id="media-sort"><option value="observed_desc">最近存入</option><option value="last_sent_desc">最近发送</option><option value="observed_asc">最早存入</option><option value="bytes_desc">文件最大</option></select></label>
+ </div>
+ <div id="media-stats" class="media-stats" aria-label="存储与数量统计"></div>
+ <p id="media-status" class="media-status" role="status" aria-live="polite"></p>
+ <div id="media-body" class="media-body" role="tabpanel" aria-labelledby="media-tab-media">
+  <section class="media-list-pane" aria-label="图片列表"><div id="media-grid" class="media-grid" aria-busy="false"></div><nav class="media-pagination" aria-label="图库分页"><button id="media-prev" type="button" class="quiet-button" disabled>上一页</button><span id="media-page">0 / 0</span><button id="media-next" type="button" class="quiet-button" disabled>下一页</button></nav></section>
+  <section id="media-detail" class="media-detail" aria-label="图片详情"><p class="media-empty">选择一张图片，查看原图与详细信息。</p></section>
+ </div>
+</dialog>
+
 <dialog id="corpus-dialog" class="corpus-dialog" aria-labelledby="corpus-title">
  <div class="dialog-heading"><div><span class="eyebrow">EXPRESSION LIBRARY</span><h2 id="corpus-title">语料库</h2></div><button type="button" class="icon-button" data-close="corpus-dialog" aria-label="关闭语料库">×</button></div>
  <nav class="corpus-tabs" role="tablist" aria-label="语料库分页"><button type="button" role="tab" data-corpus-tab="cards" class="selected" aria-selected="true" aria-controls="corpus-cards-pane">语料卡片</button><button type="button" role="tab" data-corpus-tab="likes" aria-selected="false" aria-controls="corpus-likes-pane">满意回复</button><button type="button" role="tab" data-corpus-tab="settings" aria-selected="false" aria-controls="corpus-settings-pane">学习设置</button></nav>
@@ -287,7 +314,13 @@
   <form id="exploration-form">
     <fieldset id="exploration-fields" disabled>
       <label class="check"><input id="explore-enabled" type="checkbox">启用随机刻探索</label>
-      <label class="check"><input id="explore-tiebaPatrol" type="checkbox">启用贴吧巡视（每 5 分钟检查大肥鱼吧、肥鱼避难所新帖）</label>
+      <div class="exploration-grid">
+        <label class="check"><input id="explore-tiebaPatrol" type="checkbox">启用贴吧巡视（仅大肥鱼吧新帖）</label>
+        <label>贴吧巡视间隔（分钟）<input id="explore-tiebaPatrolIntervalMinutes" type="number" min="1" max="1440" step="1" value="5" required></label>
+        <label class="check"><input id="explore-tiebaReplyWatch" type="checkbox">启用贴吧回复 / @ 通知接收</label>
+        <label>收到回复 / @ 通知后延迟唤醒（分钟）<input id="explore-tiebaReplyDelayMinutes" type="number" min="0" max="1440" step="1" value="5" required><small>0 分钟表示收到后即可唤醒。</small></label>
+      </div>
+      <label class="check"><input id="explore-allowTiebaPosts" type="checkbox" checked>允许在自主探索中发帖、回帖和回复楼中楼</label>
       <label>私聊主人 QQ<select id="explore-owner" required></select><small>来自 QQ 设置中的已授权私聊账号。</small></label>
       <div class="exploration-grid"><label>最短间隔（分钟）<input id="explore-minMinutes" type="number" min="0.1" max="10080" step="0.1" required></label><label>最长间隔（分钟）<input id="explore-maxMinutes" type="number" min="0.1" max="10080" step="0.1" required></label></div>
       <label>每次触发概率（%）<input id="explore-probability" type="number" min="0" max="100" step="0.01" required></label>
@@ -381,5 +414,90 @@
       <button id="tieba-sections-save" type="submit" class="primary-button">保存准则</button>
     </form>
   </section>
+</dialog>
+<dialog id="bilibili-dialog" aria-labelledby="bilibili-heading">
+  <div class="dialog-heading">
+    <h2 id="bilibili-heading">B 站账号</h2>
+    <button id="bilibili-close" type="button" class="icon-button" aria-label="关闭 B 站账号">×</button>
+  </div>
+  <div class="persona-tabs" role="group" aria-label="B 站面板标签页">
+    <button type="button" data-bilibili-tab="account" aria-controls="bilibili-account-tab" aria-pressed="true">账号与动态</button>
+    <button type="button" data-bilibili-tab="videos" aria-controls="bilibili-videos-tab" aria-pressed="false">发现与追剧</button>
+    <button type="button" data-bilibili-tab="settings" aria-controls="bilibili-settings-tab" aria-pressed="false">视频与探索设置</button>
+  </div>
+  <div id="bilibili-account-tab">
+  <p id="bilibili-status" role="status" aria-live="polite">正在读取账号状态…</p>
+  <div id="bilibili-scan" hidden>
+    <img id="bilibili-qr" width="196" height="196" alt="B 站官方登录二维码">
+    <p class="hint">用哔哩哔哩 App 扫码，并在手机上确认登录。二维码失效时可以重新获取。</p>
+  </div>
+  <div class="bilibili-actions">
+    <button id="bilibili-start" type="button" class="primary-button">获取登录二维码</button>
+    <button id="bilibili-check" type="button" class="quiet-button">检查登录状态</button>
+  </div>
+  <p id="bilibili-error" class="form-error" role="alert"></p>
+  <section id="bilibili-publication" aria-labelledby="bilibili-publication-heading" hidden>
+    <div class="bilibili-receipt-heading">
+      <h3 id="bilibili-publication-heading">动态发布回执</h3>
+      <button id="bilibili-publication-refresh" class="quiet-button" type="button">刷新回执</button>
+    </div>
+    <div id="bilibili-publication-receipt" role="status">
+      <p id="bilibili-publication-status"></p>
+      <p id="bilibili-publication-details" class="hint" hidden></p>
+      <a id="bilibili-publication-link" href="https://www.bilibili.com/" target="_blank" rel="noopener" hidden>打开 B 站动态</a>
+    </div>
+    <p id="bilibili-publication-error" class="form-error" role="alert"></p>
+    <div id="bilibili-publication-steps" class="bilibili-actions" aria-label="发布截图"></div>
+    <p id="bilibili-publication-interaction" class="hint" hidden>可在官网画面内点击、滚动或拖动，画面会自动更新。</p>
+    <img id="bilibili-publication-frame" alt="B 站官网发布器画面" draggable="false" hidden>
+    <div class="bilibili-actions">
+      <a id="bilibili-publication-rules" class="quiet-button" href="https://t.bilibili.com/h5/dynamic/specification" target="_blank" rel="noopener" hidden>阅读 B 站动态使用规范</a>
+    </div>
+  </section>
+  </div>
+  <div id="bilibili-videos-tab" hidden>
+    <div class="bilibili-receipt-heading">
+      <p id="bilibili-worker" role="status" class="hint"></p>
+      <button id="bilibili-videos-refresh" type="button" class="quiet-button">刷新</button>
+    </div>
+    <p id="bilibili-videos-message" role="status" aria-live="polite"></p>
+    <section class="bilibili-video-section" aria-labelledby="bilibili-follow-heading">
+      <h3 id="bilibili-follow-heading">关注的 UP 主</h3>
+      <form id="bilibili-follow-form" class="bilibili-follow-form">
+        <label>UID<input name="uid" inputmode="numeric" pattern="[1-9][0-9]{0,19}" required></label>
+        <label>名称<input name="name" maxlength="150"></label>
+        <label>备注<input name="reason" maxlength="400"></label>
+        <button type="submit" class="quiet-button">添加关注</button>
+      </form>
+      <ul id="bilibili-follow-list" class="bilibili-video-list"></ul>
+    </section>
+    <section class="bilibili-video-section" aria-labelledby="bilibili-found-heading">
+      <h3 id="bilibili-found-heading">发现与备片</h3>
+      <ul id="bilibili-found-list" class="bilibili-video-list"></ul>
+      <button id="bilibili-videos-more" class="quiet-button" type="button" hidden>更多视频</button>
+    </section>
+    <section id="bilibili-timeline" class="bilibili-video-section" aria-labelledby="bilibili-timeline-heading" hidden>
+      <div class="bilibili-receipt-heading">
+        <h3 id="bilibili-timeline-heading" tabindex="-1">视频识别结果</h3>
+        <div class="bilibili-actions">
+          <button id="bilibili-timeline-jump" class="quiet-button" type="button" hidden>定位断点</button>
+          <button id="bilibili-timeline-close" class="quiet-button" type="button">收起</button>
+        </div>
+      </div>
+      <p id="bilibili-timeline-summary" class="hint" role="status"></p>
+      <ol id="bilibili-timeline-lines" class="bilibili-video-list"></ol>
+      <button id="bilibili-timeline-more" class="quiet-button" type="button" hidden>加载后续识别结果</button>
+    </section>
+  </div>
+  <div id="bilibili-settings-tab" hidden>
+    <form id="bilibili-video-settings-form">
+      <div id="bilibili-video-setting-fields"></div>
+      <div class="bilibili-actions">
+        <button type="submit" class="primary-button" id="bilibili-save-settings" disabled>保存设置</button>
+        <button type="button" class="quiet-button" id="bilibili-restore-settings" disabled>恢复默认</button>
+      </div>
+      <p id="bilibili-settings-message" role="status" aria-live="polite"></p>
+    </form>
+  </div>
 </dialog>
 </body></html>

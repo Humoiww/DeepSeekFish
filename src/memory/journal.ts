@@ -74,15 +74,19 @@ export class MemoryJournal {
     try{if(fs.fstatSync(fd).nlink!==1)throw Error('MEMORY_LINK_REJECTED');fs.writeSync(fd,JSON.stringify({...clean,day})+'\n');}finally{fs.closeSync(fd);}
   }
   backfill():void{
-    for(const row of this.store.db.prepare('SELECT * FROM messages ORDER BY at,rowid').all() as any[])
-      this.record({id:row.id,conversation:row.grp,actor:row.usr,role:row.usr==='DeepSeekFish'?'assistant':'user',text:row.text,at:row.at,source:'existing-chat-window',sender:row.sender?senderNames(JSON.parse(row.sender)):undefined,replyTo:row.reply_to??undefined,quotedMessageId:row.quoted_message_id??undefined});
+    this.syncMessages();
+  }
+  syncMessages():number{
+    return syncMissingMessages(this.store,this.root,this);
   }
   quotedMessage(conversation:string,id:string){
+    this.syncMessages();
     const rows=this.store.db.prepare(`SELECT ${eventColumns} FROM memory_events WHERE conversation=? AND (event_id=? OR native_message_id=?) LIMIT 2`)
       .all(conversation,id,id);
     return rows.length===1?storedEvent(rows[0]):undefined;
   }
   around(conversation:string,eventId:string){
+    this.syncMessages();
     const anchor=this.store.db.prepare('SELECT observed,seq FROM memory_events WHERE conversation=? AND event_id=?').get(conversation,eventId);
     if(!anchor)return {before:[],after:[]};
     const before=this.store.db.prepare(`SELECT ${eventColumns} FROM memory_events WHERE conversation=? AND (observed,seq)<(?,?) ORDER BY observed DESC,seq DESC LIMIT 3`)
@@ -92,6 +96,7 @@ export class MemoryJournal {
     return {before,after};
   }
   read(conversation:string,args:any,now=Date.now()){
+    this.syncMessages();
     if(!args||typeof args!=='object'||Array.isArray(args))invalidRecall('arguments','expected_object');
     const extra=Object.keys(args).find(key=>!recallFields.includes(key));
     if(extra!==undefined)invalidRecall(extra,'unknown_field');
@@ -124,6 +129,7 @@ export class MemoryJournal {
     return {timezone:PROJECT_TIMEZONE,events:rows.slice(0,6).reverse().map(row=>({...storedEvent(row),text:String(row.text).slice(0,1500),...(row.text.length>1500?{nextTextOffset:1500}:{})})),offset,nextOffset:rows.length>6?offset+6:null};
   }
   recall(conversation:string,query:string,exclude:Pick<Message,'id'>[]=[],now=Date.now()){
+    this.syncMessages();
     const scope=recallScope(query,now),params:any[]=[conversation,scope.since];let where='conversation=? AND observed>=?';
     if(scope.until!==undefined){where+=' AND observed<?';params.push(scope.until);}
     if(scope.term){where+=' AND instr(lower(text),lower(?))>0';params.push(scope.term);}
@@ -132,4 +138,25 @@ export class MemoryJournal {
     for(const row of rows){if(skipped.has(row.id))continue;const text=String(row.text).slice(0,2000),cost=Buffer.byteLength(text)+160;if(bytes+cost>12000)continue;bytes+=cost;selected.push({...storedEvent(row),text});}
     return {timezone:PROJECT_TIMEZONE,...scope,events:selected.reverse(),archiveRetained:true};
   }
+}
+
+type WindowMessage={id:string;grp:string;usr:string;text:string;at:number;sender?:string|null;reply_to?:string|null;quoted_message_id?:string|null};
+function syncMissingMessages(store:Store,root:string,journal?:MemoryJournal):number{
+  const rows=store.db.prepare(`SELECT m.* FROM messages m WHERE NOT EXISTS
+    (SELECT 1 FROM memory_events e WHERE e.conversation=m.grp AND e.event_id=m.id)
+    ORDER BY m.at,m.rowid`).all() as unknown as WindowMessage[];
+  if(!rows.length)return 0;
+  // Archive writes must never outlive a rolled-back SQLite transaction.
+  if(store.db.isTransaction)throw new FishError('MEMORY_SYNC_IN_TRANSACTION');
+  const memory=journal??new MemoryJournal(root,store);
+  for(const row of rows)memory.record({id:row.id,conversation:row.grp,actor:row.usr,role:row.usr==='DeepSeekFish'?'assistant':'user',text:row.text,at:row.at,
+    source:'existing-chat-window',sender:row.sender?senderNames(JSON.parse(row.sender)):undefined,replyTo:row.reply_to??undefined,quotedMessageId:row.quoted_message_id??undefined});
+  return rows.length;
+}
+
+/** Probe before constructing a journal: an up-to-date window needs only reads. */
+export function syncMemoryFromMessages(store:Store,root?:string):number{
+  const tables=store.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('messages','memory_events')").get();
+  if(Number(tables?.n)!==2)return 0;
+  return syncMissingMessages(store,root??store.root);
 }

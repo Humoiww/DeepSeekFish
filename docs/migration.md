@@ -48,6 +48,31 @@ sudo systemctl start deepseekfish-web.service
 
 凭据准备好后运行 `sudo systemctl start deepseekfish-qq.path` 恢复网页启用/重启后的 QQ 自动启动。
 
+## 从私有 GitHub 备份迁移
+
+代码来自主仓库，运行状态来自 [记忆备份私库](https://github.com/Humoiww/DeepseekFishMemoryBackup)。切换前停止旧机的服务、定时器与 socket/path 激活入口，用现有 Deploy Key 执行最后一次 `backup-state.py run --migration`，记录远端确认的提交。新机启动后避免旧机重新启动同一账号的服务。
+
+在新机检出备份提交，并先展开到空的私有暂存目录。
+
+```bash
+git clone git@github.com:Humoiww/DeepseekFishMemoryBackup.git
+git -C DeepseekFishMemoryBackup checkout <迁移备份提交>
+python3 DeepseekFishMemoryBackup/tools/backup-state.py materialize \
+  --repository DeepseekFishMemoryBackup --output "$PWD/fish-restore"
+```
+
+从主仓库准备发行包和服务账户，新机停止所有肥鱼服务后才放入暂存目录的状态。使用主仓库的代码，暂存目录里的源码仅作为备份时点的副本。
+
+| 恢复内容 | 目标与属主 |
+| --- | --- |
+| `config/local.json` | 应用根目录下的 `config/`，按新机检查绑定地址和非机密设置 |
+| `runtime/data/`、`runtime/memory/`、`runtime/outputs/`、`runtime/logs/`、`runtime/workspace/`、`runtime/character/` | 应用下同名路径，属主 `deepseekfish:deepseekfish` |
+| `runtime/tieba-account/` 中的回执数据库和策略 | 应用下同名目录，属主 `fishview:fishview` |
+| `migration/bilibili/receipts.sqlite` | 安装 capture 后移至 `/srv/deepseekfish/capture/state/bilibili-tools/receipts.sqlite`，属主 `fishview:fishview` |
+| `migration/development/history.sqlite` 和 `migration/windows-workspace/history.sqlite` | 历史归档，单独保存。启动服务前按需审核并重新提交未完成任务 |
+
+目标数据库如已存在，先备份其数据库及 WAL/SHM，再在停服状态下替换；避免把新建空库的 WAL/SHM 与备份库混用。迁移后重新填写 API Key、设置私网地址及 Worker 认证，并重新登录 QQ、Codex、贴吧和 B 站。新机的每日备份请用单独的 Deploy Key 配置。
+
 ## 哪些内容不进 Git
 
 API Key、QQ 登录状态、OneBot Token、Codex 登录、管理会话令牌、SSH 密钥只留私有运行目录。`node_modules`、`dist` 和便携 Node 由锁文件及现有安装脚本恢复，无须向 Git 上传数百 MB 的可再生成文件。聊天、数据库和生成图片属于运行状态，迁移时使用私有状态归档，不发布到公开仓库；角色原始设定集已在 `assets/character/` 跟踪。
