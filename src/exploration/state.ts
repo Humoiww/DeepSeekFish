@@ -2,14 +2,15 @@ import {randomUUID,randomInt} from 'node:crypto';
 import {redact,type Store} from '../storage/db.js';
 import {sanitizeGroupName} from '../memory/group-names.js';
 import {ProviderError} from '../diagnostics.js';
-import {toolArgumentError} from '../agent/tool-feedback.js';
+import {isCuriosityTool,toolArgumentError} from '../agent/tool-feedback.js';
 import {FishError} from '../types.js';
 import {conversationAllowed,type Config} from '../config.js';
-import {publicUrl} from '../search/provider.js';
+import {publicUrl,publicUrlIssue} from '../search/provider.js';
 import {dailyPostHint,setDailyPostHint} from '../tieba/daily-post.js';
 import {tiebaReplyBadge} from '../tieba/reply-badge.js';
 import {tiebaPatrolStatus} from '../tieba/patrol-watch.js';
 import type {PublishInput} from '../tieba/posting.js';
+import {validVideoId} from '../windows-workspace/video-protocol.js';
 import {importExplorationLinks,rememberExplorationLinks} from './links.js';
 
 export const random=()=>randomInt(0,0x100000000)/0x100000000;
@@ -73,13 +74,45 @@ export function readCuriosity(store:Store,args:any={},accounts:readonly string[]
   throw toolArgumentError('query','请填写最多 200 字符的检索文本。');
  if(args.id){
   const row=store.db.prepare('SELECT * FROM curiosity_entries WHERE id=?').get(args.id);
-  if(!row)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry',field:'id'});
+  if(!row)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry',field:'id',
+   reason:'好奇心日志里没有这个条目 ID。请用 read_curiosity({}) 列出条目，或用 query 搜索后再传入真实 id。'});
   const revisions=store.db.prepare('SELECT version,at,entry FROM curiosity_revisions WHERE id=? ORDER BY version DESC LIMIT 10').all(args.id);
   return {entry:publicEntry(row,accounts),revisions:revisions.map(r=>({version:r.version,at:r.at,entry:publicEntry(JSON.parse(String(r.entry)),[...accounts,String(row.conversation??'')])}))};
  }
  const rows=store.db.prepare("SELECT id,title,substr(content,1,500) AS preview,sources,updated,version,removed,origin_kind,group_name,conversation FROM curiosity_entries WHERE removed=? AND (?='' OR instr(lower(title||content),lower(?))>0) ORDER BY updated DESC,id LIMIT 11 OFFSET ?")
   .all(Number(args.removed===true),args.query??'',args.query??'',args.offset??0);
  return {entries:rows.slice(0,10).map(row=>publicEntry(row,accounts)),nextOffset:rows.length>10?(args.offset??0)+10:null};
+}
+function invalidCuriosityField(field:string,reason:string){
+ return new ProviderError('CURIOSITY_ENTRY_INVALID',{field,reason});
+}
+const sourceReasons={
+ format:'来源不是完整网址。请填写公开的 HTTP 或 HTTPS 网址。没有公开网址时可省略 sources。',
+ protocol:'来源的网址协议不受支持。请使用 HTTP 或 HTTPS。',
+ credentials:'来源网址带有用户名或密码。请使用不带登录信息的公开网址。',
+ port:'来源网址使用了不支持的端口。请选用使用默认端口或端口 80、443 的公开网址。',
+ host:'来源网址的主机不符合公开地址要求。例如本机或内网地址无法作为公开来源。请填写完整的公开 HTTP 或 HTTPS 网址。',
+};
+export function validateCuriosityFields(title:unknown,content:unknown,sources:unknown,maxContentChars=32000,maxSources=50){
+ if(typeof title!=='string'||!title.trim())throw invalidCuriosityField('title','请填写非空标题。');
+ if(title.length>200)throw invalidCuriosityField('title',`标题有 ${title.length} 字符，超过 200 字符上限。请缩短标题。`);
+ if(typeof content!=='string')throw invalidCuriosityField('content','请填写正文文本。');
+ if(content.length>maxContentChars)
+  throw invalidCuriosityField('content',`正文有 ${content.length} 字符，超过 ${maxContentChars} 字符上限。请缩短正文。`);
+ if(!Array.isArray(sources))throw invalidCuriosityField('sources','请传入网址数组。没有来源网址时可省略 sources。');
+ if(sources.length>maxSources)
+  throw invalidCuriosityField('sources',`传入 ${sources.length} 条来源，超过 ${maxSources} 条上限。请保留最相关的来源。`);
+ for(const [index,source] of sources.entries()){
+  const field=`sources[${index}]`;
+  if(typeof source!=='string')throw invalidCuriosityField(field,'这条来源的类型无效，请填入网址字符串。');
+  if(source.length>8192)throw invalidCuriosityField(field,`这条来源有 ${source.length} 字符，超过 8192 字符上限。请使用较短的公开网址。`);
+  const issue=publicUrlIssue(source);
+  if(!issue)continue;
+  const bvid=source.trim();
+  if(issue==='format'&&validVideoId(bvid))
+   throw invalidCuriosityField(field,`收到的是 B 站 BV 号，请改用完整视频网址 https://www.bilibili.com/video/${bvid}/。`);
+  throw invalidCuriosityField(field,sourceReasons[issue]);
+ }
 }
 export function writeCuriosity(store:Store,run:string,args:any,now=Date.now(),origin?:CuriosityOrigin){
  ensureCuriositySchema(store);
@@ -90,12 +123,22 @@ export function writeCuriosity(store:Store,run:string,args:any,now=Date.now(),or
  if(args.remove!==undefined&&typeof args.remove!=='boolean')throw toolArgumentError('remove','请填写布尔值 true 或 false。');
  const write=()=>{
   const old=args.id?store.db.prepare('SELECT * FROM curiosity_entries WHERE id=?').get(args.id):undefined;
-  if(args.id&&!old)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry',field:'id'});
-  if(old&&args.version!==old.version)throw new ProviderError('CURIOSITY_VERSION_CHANGED',{
-   stage:'check_entry_version',field:'version',currentVersion:old.version,submittedVersion:Number.isSafeInteger(args.version)?args.version:null,
-  });
+  if(args.id&&!old)throw new ProviderError('CURIOSITY_NOT_FOUND',{stage:'lookup_entry',field:'id',
+   reason:'无法修改这个条目，日志中没有这个 id。请用 read_curiosity 查询真实 ID；想新建笔记时可省略 id。'});
+  if(old&&args.version!==old.version){
+   const currentVersion=Number(old.version);
+   const submittedVersion=Number.isSafeInteger(args.version)?args.version:null;
+   const reason=args.version===undefined?'修改已有条目时需要填入 version，本次未提供。':
+    submittedVersion===null?'version 必须是整数，本次提供的值无效。':
+    `提交的版本是 ${submittedVersion}，条目当前版本是 ${currentVersion}。`;
+   const hint=submittedVersion!==null&&submittedVersion<currentVersion?
+    `你的底稿版本较旧。请先核对最新正文并合并改动，再按最新读到的版本原样填写 version。本次检查的当前版本是 ${currentVersion}。如果无法核对正文，请暂缓修改。`:
+    `请核对第 ${currentVersion} 版正文，在原修改请求中填入 "version": ${currentVersion}。version 填已保存的当前版本，保存成功后由系统递增。`;
+   throw new ProviderError('CURIOSITY_VERSION_CHANGED',{stage:'check_entry_version',field:'version',
+    currentVersion,submittedVersion,reason,hint});
+  }
   const title=args.title??old?.title,content=args.content??old?.content,sources=args.sources??(old?JSON.parse(String(old.sources)):[]);
-  if(typeof title!=='string'||!title.trim()||title.length>200||typeof content!=='string'||content.length>32000||!Array.isArray(sources)||sources.length>50||sources.some(u=>typeof u!=='string'||u.length>8192||!publicUrl(u)))throw new FishError('CURIOSITY_ENTRY_INVALID');
+  validateCuriosityFields(title,content,sources);
   const id=old?.id??randomUUID(),version=Number(old?.version??0)+1,originKind=origin?.originKind??old?.origin_kind??'exploration',
    groupName=origin?sanitizeGroupName(origin.groupName)??null:old?.group_name??null,conversation=origin?.conversation??old?.conversation??null,
    entry={id,title,content,sources,removed:args.remove??false,version,originKind,...(groupName?{groupName}:{})};
@@ -229,6 +272,9 @@ export class ExplorationState{
     // Compact factual index outlives verbose traces; this is not a required model report.
     const a=JSON.stringify(args),summary:any={};
     for(const k of ['url','title','error','stage','submissionStatus','requestSent','requestId','elapsedMs','providerCode','retcode','sent','deliveryStatus','imageId','catalogId','id','version','state','billing'])if(result?.[k]!==undefined)summary[k]=result[k];
+    if(isCuriosityTool(tool)&&typeof result?.error==='string'){
+      for(const k of ['field','reason','hint','currentVersion','submittedVersion'])if(result[k]!==undefined)summary[k]=result[k];
+    }
     summary.excerpt=String(result?.text??result?.content??result?.description??'').slice(0,600);
     const candidates=result?.results??result?.images;
     summary.sources=(Array.isArray(candidates)?candidates:[]).slice(0,8).map((r:any)=>({url:r.url??r.image?.sourceUrl,id:r.id??r.image?.id,title:String(r.title??r.description??'').slice(0,200)}));

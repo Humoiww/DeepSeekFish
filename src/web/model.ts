@@ -30,7 +30,6 @@ export class WebModel {
       });
       const {text,tool_calls:calls,...details}=result;
       const error=(code:string)=>Object.assign(new ModelResponseError(code,result.usage,{finishReason:result.finishReason}),{billing:result.billing,route:result.route});
-      if(this.ledger.store.getMeta('budgetFault'))throw error('BUDGET_USAGE_FAULT');
       if(calls&&(calls.length>6||calls.some(call=>call.id.length>120||call.function.arguments.length>16000)))throw error('INVALID_TOOL_CALL');
       if(!text&&!calls?.length)throw error((result.route?.provider==='opencode_go'?'OPENCODE':'DEEPSEEK')+'_EMPTY_RESPONSE');
       return {content:text,...(calls?.length?{tool_calls:calls}:{}),...details};

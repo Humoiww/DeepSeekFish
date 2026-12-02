@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
 import {test} from 'node:test';
 import {BilibiliVideoService} from '../src/bilibili/video-service.js';
-import {BilibiliVideoStore,videoDefaults,watchPack} from '../src/bilibili/video-store.js';
+import {BilibiliVideoStore,videoDefaults,videoSettings,watchPack} from '../src/bilibili/video-store.js';
 import {bilibiliVideoPanel} from '../src/web/bilibili-video.js';
 import {functionPolicies,type JsonObject} from '../src/windows-workspace/protocol.js';
-import {chunkLimit,prepareDefaults,type VideoFunction} from '../src/windows-workspace/video-protocol.js';
+import {chunkLimit,maxVideoDurationSec,prepareDefaults,type VideoFunction} from '../src/windows-workspace/video-protocol.js';
 import type {WindowsVideoClient} from '../src/windows-workspace/client.js';
 import type {PublicReader} from '../src/search/public-web.js';
 import {fixture} from './helpers.js';
@@ -24,6 +24,18 @@ const payload={bvid,page:1,video:{bvid,title:'小鱼追剧',owner:{name:'小小'
  ]};
 const largePack=()=>Buffer.from(JSON.stringify({...payload,extra:'鱼'.repeat(30000)}));
 const hashed=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+
+test('备片允许超过两小时，并在设置和 Worker 协议中拒绝超过四小时的上限',()=>{
+ assert.equal(videoSettings({}).maxDurationSec,14400);
+ for(const maxDurationSec of [7201,maxVideoDurationSec]){
+  assert.equal(videoSettings({maxDurationSec}).maxDurationSec,maxDurationSec);
+  assert.deepEqual(functionPolicies['video.prepare'].args({bvid,options:{...prepareDefaults,maxDurationSec}}),
+   {bvid,page:1,forceReprocess:undefined,options:{...prepareDefaults,maxDurationSec}});
+ }
+ const overLimit=maxVideoDurationSec+1;
+ assert.throws(()=>videoSettings({maxDurationSec:overLimit}),/SETTINGS_INVALID/);
+ assert.throws(()=>functionPolicies['video.prepare'].args({bvid,options:{...prepareDefaults,maxDurationSec:overLimit}}),/INVALID_ARGS/);
+});
 
 test('观影包兼容 Windows 帧数别名和毫秒耗时，同时优先使用秒字段',()=>{
  for(const stats of [
@@ -195,7 +207,13 @@ test('探索仅带入当前主人的近期未完成备片，并区分短任务�
   const syncing=add('syncing','syncing',{page:3});
   const unknown=add('unknown','unknown',{page:4,bvid:bvidWithoutTitle});
   add('ready','ready');
-  add('failed','failed');
+  const error='BILIBILI_VIDEO_NOT_FOUND',message='B 站未找到视频资料（HTTP 200，业务码 -404，B 站返回「啥都木有」）。';
+  for(const [owner,page] of [[actor,4],[actor,5],[other,5]] as const){
+   const id=randomUUID();
+   data.addJob(id,owner,'video.prepare',{bvid:bvidWithoutTitle,page},'fish');
+   data.updateJob(id,'failed','metadata',null,error,message);
+  }
+  const retry=add('queued','queued',{bvid:bvidWithoutTitle,page:4});
   add('queued','queued',{owner:other});
   const short=add('leased','leased',{name:'video.inspect_frame'});
 
@@ -207,14 +225,64 @@ test('探索仅带入当前主人的近期未完成备片，并区分短任务�
   const shortReceipt=await service.status(actor,short,signal);
   assert.equal('waitInBackground' in shortReceipt,false);
   assert.match(String('message' in shortReceipt&&shortReceipt.message),/video_prepare_status/);
-  assert.deepEqual(data.exploration(actor)?.preparing.map(job=>job.jobId),['J4','J3']);
+  assert.deepEqual(data.exploration(actor)?.preparing.map(job=>job.jobId),['J9','J4']);
+  assert.deepEqual(data.exploration(actor)?.failedPreparations.map(receipt=>({...receipt})),[
+   {jobId:'J7',bvid:bvidWithoutTitle,page:5,title:bvidWithoutTitle,status:'failed',stage:'metadata',error,message},
+  ]);
+  const failure=await service.status(actor,'J7',signal);
+  assert.ok('message' in failure);
+  assert.equal(failure.message,message);
   data.save({maxActiveWatchingInPrompt:5});
   const preparing=data.exploration(actor)?.preparing;
-  assert.deepEqual(preparing?.map(job=>job.jobId),['J4','J3','J2','J1']);
+  assert.deepEqual(preparing?.map(job=>job.jobId),['J9','J4','J3','J2','J1']);
   assert.equal(preparing?.[0].title,bvidWithoutTitle);
-  assert.deepEqual(preparing?.[2],{bvid,page:2,title:payload.video.title,jobId:'J2',status:'leased',stage:'transcribing',progress:{done:1,total:2}});
+  assert.equal(data.job(actor,retry)?.ref,'J9');
+  assert.deepEqual(preparing?.[3],{bvid,page:2,title:payload.video.title,jobId:'J2',status:'leased',stage:'transcribing',progress:{done:1,total:2}});
   data.save({maxActiveWatchingInPrompt:0});
   assert.deepEqual(data.exploration(actor)?.preparing,[]);
+ }finally{f.cleanup();}
+});
+
+test('无参数状态查询汇总当前主人的观影、已备片、在途、失败与看完记录',async()=>{
+ const f=fixture();
+ try{
+  const data=new BilibiliVideoStore(f.store,()=>100),service=new BilibiliVideoService(data);
+  const prepare=(owner:string,page:number)=>{
+   const id=randomUUID();
+   data.addJob(id,owner,'video.prepare',{bvid,page},'fish');
+   data.savePack(watchPack({...payload,page},bvid,page),'a'.repeat(64),data.job(owner,id)!);
+  };
+  prepare(actor,1);
+  prepare(actor,2);
+  prepare(actor,3);
+  prepare(other,4);
+  data.watchNext(actor,bvid,1,'line');
+  data.watchNext(actor,bvid,3,'line',39);
+  data.watchNext(other,bvid,4,'line');
+  const pending=randomUUID(),failed=randomUUID(),foreign=randomUUID();
+  data.addJob(pending,actor,'video.prepare',{bvid,page:5},'fish');
+  data.updateJob(pending,'leased','download',{done:1,total:3});
+  data.addJob(failed,actor,'video.prepare',{bvid,page:6},'fish');
+  data.updateJob(failed,'failed','metadata',null,'METADATA_ERROR','读取资料失败');
+  data.addJob(foreign,other,'video.prepare',{bvid,page:7},'fish');
+  const query=(input:unknown)=>service.execute('video_prepare_status',input,actor,'fish',false,'overview',signal);
+  const overview={watching:[
+   {bvid,page:1,title:payload.video.title,status:'watching',progressPercent:20},
+   {bvid,page:2,title:payload.video.title,status:'ready',progressPercent:0},
+  ],preparing:[{bvid,page:5,title:payload.video.title,jobId:'J5',status:'leased',stage:'download',progress:{done:1,total:3}}],
+   failedPreparations:[{bvid,page:6,title:payload.video.title,jobId:'J6',status:'failed',stage:'metadata',error:'METADATA_ERROR',message:'读取资料失败'}],
+   finished:[{bvid,page:3,title:payload.video.title}]};
+  for(const args of [{},{jobId:''},{bvid:''},{jobId:'',bvid:''}]){
+   const receipt=await query(args);
+   assert.ok('watching' in receipt&&typeof receipt.message==='string');
+   const {message,...result}=receipt;
+   assert.match(message,/观影与备片总览/);
+   assert.deepEqual(JSON.parse(JSON.stringify(result)),{ok:true,isError:false,...overview});
+  }
+  data.save({explorationEnabled:false,maxActiveWatchingInPrompt:0});
+  assert.equal(data.exploration(actor),undefined);
+  const off=await query({});
+  assert.ok('watching' in off&&off.watching.length===2);
  }finally{f.cleanup();}
 });
 
@@ -263,10 +331,15 @@ test('任务短号和旧 UUID 统一查到同一回执，BV 可查最近备片�
   }
   assert.equal(data.resolveJobId(other,'J1'),undefined);
   assert.equal(data.resolveJobId(actor,'ab85fe9'),undefined);
-  const missing=await query({});
+  const missing=await query({jobId:'J999'});
   assert.ok('error' in missing&&'message' in missing);
   assert.equal(missing.error,'BILIBILI_VIDEO_JOB_NOT_FOUND');
   assert.match(String(missing.message),/video_watch_next\(\{bvid\}\).*video_prepare\(\{bvid\}\)/);
+  const unknownVideo=await query({bvid:'BV1xx411c7mZ'});
+  assert.ok('error' in unknownVideo);
+  assert.equal(unknownVideo.error,'BILIBILI_VIDEO_JOB_NOT_FOUND');
+  const explicitWithEmptyBvid=await query({jobId:'J1',bvid:''});
+  assert.equal('jobId' in explicitWithEmptyBvid&&explicitWithEmptyBvid.jobId,'J1');
 
   data.addJob(collision,actor,'video.prepare',{bvid,page:1},'fish');
   const ambiguous=await query({jobId:'ab85fe93'});

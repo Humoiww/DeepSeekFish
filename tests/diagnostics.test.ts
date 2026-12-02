@@ -45,12 +45,19 @@ test('successful model snapshots do not mutate, expose secrets or count the same
  const f=fixture(),trace:any[]=[],messages:ChatMessage[]=[{role:'system',content:'hello'}, {role:'user',content:[{type:'text',text:'图'}, {type:'image_url',image_url:{url:'data:image/png;base64,AAABBB',detail:'high'}}]}];
  const tools=[{type:'function' as const,function:{name:'browse_page',description:'browse',parameters:{type:'object'}}}],toolCall={id:'native-id',type:'function',function:{name:'browse_page',arguments:'{"url":"https://example.com/?token=secret-url"}'}};
  try{
-  const model=new BudgetedModel(new DeepSeekModel('fixture-key',f.cfg,(async()=>new Response(JSON.stringify({id:'response-123',choices:[{finish_reason:'tool_calls',message:{content:'去看看',tool_calls:[toolCall]}}],usage:{prompt_tokens:100,completion_tokens:20,prompt_cache_hit_tokens:60,prompt_cache_miss_tokens:40}}))) as typeof fetch),f.ledger,f.cfg);
+  const thought='先核对刚看到的画面。\nBearer thought-fixture-secret';
+  const model=new BudgetedModel(new DeepSeekModel('fixture-key',f.cfg,(async()=>new Response(JSON.stringify({id:'response-123',choices:[{finish_reason:'tool_calls',message:{content:'去看看',reasoning_content:thought,tool_calls:[toolCall]}}],usage:{prompt_tokens:100,completion_tokens:20,prompt_cache_hit_tokens:60,prompt_cache_miss_tokens:40}}))) as typeof fetch),f.ledger,f.cfg);
   await traceModel(trace,()=>{},modelPayload(f.cfg(),messages,256,{tools}),0,onReservation=>model.complete('g','u',messages,{tools,onReservation}));
+  assert.equal(trace[0].reasoning,'先核对刚看到的画面。\nBearer [REDACTED]');
   messages[0].content='changed';assert.equal(trace[0].request.messages[0].content,'hello');assert.equal(trace[0].responseId,'response-123');assert.ok(!JSON.stringify(trace[0].request).includes('AAABBB'));
   trace.push({name:'browse_page',round:0,callId:'native-id',state:'failed',result:{error:'INTERNAL_ERROR'},diagnostic:errorDiagnostic(new TypeError('missing title'))});
   fs.mkdirSync(f.root+'/runtime/logs/qq');fs.writeFileSync(f.root+'/runtime/logs/qq/native.json',JSON.stringify(diagnosticSafe({trace})));
   const d=await new ActivityHistory(f.root,f.store,f.store).detail('qq:native');assert.equal(d.usage.total,120);assert.equal(d.usage.cachedInput,60);assert.equal(d.counts.tools,1);assert.equal(d.events.find(e=>e.type==='tool')?.diagnostic.message,'missing title');assert.ok(!JSON.stringify(d).includes('secret-url'));
+  assert.equal(d.events.find(e=>e.type==='model')?.result.reasoning,trace[0].reasoning);
+  assert.ok(!JSON.stringify(d).includes('thought-fixture-secret'));
+  const blank:any[]=[];
+  await traceModel(blank,()=>{},null,1,async()=>({text:'',reasoning:' \n '}));
+  assert.ok(!Object.hasOwn(blank[0],'reasoning'));
  }finally{f.cleanup();}
 });
 

@@ -23,6 +23,7 @@ import type {PublicPoster} from '../src/search/public-web.js';
 import type {Store} from '../src/storage/db.js';
 import {BilibiliVideoService} from '../src/bilibili/video-service.js';
 import {BilibiliVideoStore,watchPack} from '../src/bilibili/video-store.js';
+import {ActivityHistory} from '../src/web/activity.js';
 
 const usage={input:12,output:3};
 
@@ -83,21 +84,27 @@ async function explore(responses:ModelResult[],setup:{before?:(state:Exploration
    steps.push(...page.trace);offset=page.nextOffset;
   }
   const log=JSON.parse(fs.readFileSync(f.root+'/runtime/logs/exploration/'+run.id+'.json','utf8'));
-  return {run:state.get(run.id),calls,steps,visited,sent:transport.sent,badge:state.status().tiebaRedDot,
+  const activity=video?await new ActivityHistory(f.root,f.store,f.store).detail('exploration:'+run.id):undefined;
+  const modelRecall=video?explorationRead(f.root,state,run.id,0,run.owner):undefined;
+  return {run:state.get(run.id),calls,activity,modelRecall,steps,visited,sent:transport.sent,badge:state.status().tiebaRedDot,
    personaPrefix:personaSettings(f.root).blocks.filter(block=>block.kind!=='kaomoji').map(block=>block.text.trim()).filter(Boolean).join('\n'),
    request:log.request,inputContext:log.inputContext,
    seen:f.store.db.prepare('SELECT account,id,kind FROM tieba_reply_seen ORDER BY id').all()};
  }finally{await worker.stop();f.cleanup();}
 }
 
-test('探索只在临近上限且刚看过视频时提示留断点，人格仍在最后',async()=>{
+test('探索看完片段回到同一主模型流程，保留思考和临近上限的断点提示',async()=>{
  const bvid='BV18m1KzeEbi';
  const browse=(n:number)=>tool('browse-'+n,'browse_page',{url:'https://example.com/video-test'});
+ const watch=(id:string)=>tool(id,'video_watch_next',{bvid,mode:'line'});
+ const first=watch('watch-early');
+ first.tool_calls!.push(...watch('watch-second').tool_calls!);
  const result=await explore([
-  tool('watch-early','video_watch_next',{bvid,mode:'line'}),
-  ...Array.from({length:11},(_,i)=>browse(i)),
-  tool('watch-late','video_watch_next',{bvid,mode:'line'}),
-  browse(11),
+  first,
+  {...browse(0),reasoning:'刚才两段的声音有呼应。'},
+  ...Array.from({length:10},(_,i)=>browse(i+1)),
+  watch('watch-late'),
+  {...browse(11),reasoning:'下一段留到下次看。'},
   tool('finish','finish_exploration',{note:'下次继续看。'}),
  ],{video(store){
   const data=new BilibiliVideoStore(store);
@@ -113,6 +120,16 @@ test('探索只在临近上限且刚看过视频时提示留断点，人格仍�
  assert.doesNotMatch(String(result.calls[1].messages.at(-2)?.content),notice);
  assert.match(String(result.calls[13].messages.at(-2)?.content),notice);
  assert.doesNotMatch(String(result.calls[14].messages.at(-2)?.content),notice);
+ assert.equal(result.calls.length,15);
+ assert.ok(!result.calls.some(call=>call.options.toolChoice==='record_video_reactions'));
+ assert.ok(!result.steps.some(step=>step.phase==='video_reaction'||step.videoReactions));
+ assert.deepEqual(result.calls[1].messages.filter(message=>message.role==='tool').map(message=>message.tool_call_id),
+  ['watch-early','watch-second']);
+ assert.deepEqual(result.activity?.events.filter(event=>event.type==='model').map(event=>event.result.reasoning).filter(Boolean),
+  ['刚才两段的声音有呼应。','下一段留到下次看。']);
+ assert.ok(!JSON.stringify(result.modelRecall).includes('刚才两段的声音有呼应。'));
+ assert.equal(result.run.tokens,result.calls.length*(usage.input+usage.output));
+ assert.deepEqual(result.sent,[]);
 });
 
 test('exploration keeps a stable prompt prefix through text-only recovery and preserves its final persona',async()=>{
@@ -128,6 +145,7 @@ test('exploration keeps a stable prompt prefix through text-only recovery and pr
  const tools=result.calls[0].options.tools;
  assertVoiceHint(tools,'send_message','text',OUTBOUND_VOICE_HINT,{type:'string'});
  assertVoiceHint(tools,'write_curiosity','content',INNER_VOICE_HINT,{type:'string'});
+ assertVoiceHint(tools,'write_curiosity','version','读到 9 就传 9',{type:'integer'});
  assertVoiceHint(tools,'propose_project','idea',INNER_VOICE_HINT,{type:'string'});
  assertVoiceHint(tools,'finish_exploration','note',INNER_VOICE_HINT,{type:'string'});
  const recovery=result.calls[3];

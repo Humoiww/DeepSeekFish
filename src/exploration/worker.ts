@@ -51,7 +51,7 @@ export function explorationRead(root:string,state:ExplorationState,id:unknown,of
  const stat=fs.lstatSync(file);if(!stat.isFile()||stat.nlink!==1||stat.size>9*1024*1024)throw new FishError('EXPLORATION_LOG_INVALID');
  const log=JSON.parse(fs.readFileSync(file,'utf8')),page=log.trace.slice(offset,offset+10);
  // The owner UI can inspect diagnostics; model recall only receives experiences.
- const trace=owner?page.map(({request,diagnostic,diagnostics,providerResponse,...entry}:any)=>entry):page;
+ const trace=owner?page.map(({request,diagnostic,diagnostics,providerResponse,reasoning,...entry}:any)=>entry):page;
  return {run:row,trace,offset,nextOffset:offset+trace.length<log.trace.length?offset+trace.length:null};
 }
 export class ExplorationWorker{

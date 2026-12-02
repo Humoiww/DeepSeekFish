@@ -295,7 +295,7 @@ export class BilibiliVideoStore{
    const reusedFirstFrame=sameFrameAsPrev?first.frameId:null;
    const singleNewFrame=single?.frameId!==reusedFirstFrame?single:undefined;
    return {bvid,page,mode:kind,
-    paceHint:finished?undefined:'可以先在心里吐槽或记下刚看到的片段，随时留个断点，下次探索接着看。',
+    paceHint:finished?undefined:'想吐槽的话，可以在下一轮动作的同一条回复里，用第一人称带一句刚看到的感受。随时可以留个断点，下次探索接着看。',
     startSec:first?first.startMs/1000:undefined,endSec:first?endMs/1000:undefined,
     watchedLines:end,totalLines,progressPercent:Math.round(100*end/totalLines),finished,
     lines:lines.map(({text,type,startMs,endMs,frameId})=>({text,type,startSec:startMs/1000,endSec:endMs/1000,
@@ -332,23 +332,42 @@ export class BilibiliVideoStore{
   return {videos:videos.slice(0,30).map(row=>({...row,progress:row.progress?JSON.parse(row.progress) as JsonObject:null})),
    nextOffset:videos.length>30?offset+30:null,follows:this.follows()};
  }
- exploration(owner:string){
-  const settings=this.settings();
-  if(!settings.enabled||!settings.explorationEnabled)return;
+ watchOverview(owner:string,limit=5){
   const db=this.store.db;
   const watching=db.prepare(`SELECT c.bvid,c.page,coalesce(nullif(c.title,''),c.bvid) AS title,
+   CASE WHEN w.cursor_line>0 THEN 'watching' ELSE 'ready' END AS status,
    round(100.0*coalesce(w.cursor_line,0)/c.total_lines) AS progressPercent
    FROM bilibili_video_catalog c LEFT JOIN bilibili_video_watch_state w ON w.owner=? AND w.bvid=c.bvid AND w.page=c.page
-   WHERE coalesce(w.cursor_line,0)<c.total_lines ORDER BY coalesce(w.last_watched_at,c.prepared_at) DESC LIMIT ?`).all(owner,settings.maxActiveWatchingInPrompt);
+   WHERE coalesce(w.cursor_line,0)<c.total_lines AND (w.owner IS NOT NULL OR EXISTS (
+    SELECT 1 FROM bilibili_video_jobs j WHERE j.owner=? AND j.bvid=c.bvid AND j.page=c.page
+    AND j.function_name='video.prepare' AND j.status='ready'))
+   ORDER BY status DESC,coalesce(w.last_watched_at,c.prepared_at) DESC,c.bvid,c.page LIMIT ?`).all(owner,owner,limit);
   const jobs=db.prepare(`SELECT j.bvid,j.page,coalesce(nullif(d.title,''),j.bvid) AS title,
    'J'||j.rowid AS jobId,j.status,j.stage,j.progress_json AS progress
    FROM bilibili_video_jobs j LEFT JOIN bilibili_discovered_videos d ON d.bvid=j.bvid
    WHERE j.owner=? AND j.function_name='video.prepare' AND j.status IN ('queued','leased','syncing','unknown')
-   ORDER BY j.created_at DESC,j.rowid DESC LIMIT ?`).all(owner,settings.maxActiveWatchingInPrompt) as {
+   ORDER BY j.created_at DESC,j.rowid DESC LIMIT ?`).all(owner,limit) as {
     bvid:string;page:number;title:string;jobId:string;status:string;stage:string|null;progress:string|null;
    }[];
   const preparing=jobs.map(({progress,...job})=>({...job,progress:progress===null?null:JSON.parse(progress) as JsonObject}));
-  return {watching,preparing,followedUps:Number(db.prepare('SELECT count(*) AS n FROM bilibili_followed_ups WHERE active=1').get()?.n),
+  const failedPreparations=db.prepare(`SELECT 'J'||j.rowid AS jobId,j.bvid,j.page,coalesce(nullif(d.title,''),j.bvid) AS title,j.status,j.stage,
+   j.error_code AS error,j.error_message AS message FROM bilibili_video_jobs j LEFT JOIN bilibili_discovered_videos d ON d.bvid=j.bvid
+   WHERE j.owner=? AND j.function_name='video.prepare' AND j.status='failed' AND j.updated_at>=?
+   AND j.error_code IS NOT NULL AND j.error_message IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM bilibili_video_jobs newer
+    WHERE newer.owner=j.owner AND newer.bvid=j.bvid AND newer.page=j.page AND newer.function_name=j.function_name
+    AND (newer.created_at,newer.rowid)>(j.created_at,j.rowid))
+   ORDER BY j.updated_at DESC,j.rowid DESC LIMIT 3`).all(owner,this.now()-86_400_000);
+  const finished=db.prepare(`SELECT c.bvid,c.page,coalesce(nullif(c.title,''),c.bvid) AS title
+   FROM bilibili_video_watch_state w JOIN bilibili_video_catalog c ON c.bvid=w.bvid AND c.page=w.page
+   WHERE w.owner=? AND w.status='finished' ORDER BY w.last_watched_at DESC,c.bvid,c.page LIMIT 3`).all(owner);
+  return {watching,preparing,failedPreparations,finished};
+ }
+ exploration(owner:string){
+  const settings=this.settings();
+  if(!settings.enabled||!settings.explorationEnabled)return;
+  return {...this.watchOverview(owner,settings.maxActiveWatchingInPrompt),
+   followedUps:Number(this.store.db.prepare('SELECT count(*) AS n FROM bilibili_followed_ups WHERE active=1').get()?.n),
    discoveryMode:settings.explorationDiscoveryMode,keywords:settings.explorationKeywords};
  }
 }

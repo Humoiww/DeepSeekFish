@@ -13,18 +13,22 @@ export const searchEvidence=(results:SearchResult[])=>({source:'DeepSeek Search'
 export interface FetchedPage {url:string;title:string;content:string;truncated:boolean;fetchedAt:string}
 export interface SearchProvider { search(query:string):Promise<SearchResult[]>;fetch?(url:string):Promise<FetchedPage> }
 /** No arbitrary URL fetching: only a fixed official API. IPv6 literals fail closed. */
-export function publicUrl(raw:string): boolean {
+export function publicUrlIssue(raw:string):'format'|'protocol'|'credentials'|'port'|'host'|undefined{
   try {
     const u=new URL(raw),host=u.hostname.toLowerCase().replace(/\.$/,'');
-    if (!['https:','http:'].includes(u.protocol)||u.username||u.password||u.port&& !['80','443'].includes(u.port)) return false;
-    if (!host.includes('.')||host.includes(':')||host.startsWith('[')||/\.(localhost|local|internal|lan|home|test|invalid)$/.test(host)) return false;
+    if (!['https:','http:'].includes(u.protocol)) return 'protocol';
+    if (u.username||u.password) return 'credentials';
+    if (u.port&&!['80','443'].includes(u.port)) return 'port';
+    if (!host.includes('.')||host.includes(':')||host.startsWith('[')||/\.(localhost|local|internal|lan|home|test|invalid)$/.test(host)) return 'host';
     if (isIP(host)) {
       const [a,b]=host.split('.').map(Number);
-      return !(a===0||a===10||a===127||a===169&&b===254||a===172&&b>=16&&b<=31||a===192&&b===168||a===100&&b>=64&&b<=127||a>=224||a===198&&[18,19].includes(b)||a===192&&b===0);
+      if(a===0||a===10||a===127||a===169&&b===254||a===172&&b>=16&&b<=31||a===192&&b===168||a===100&&b>=64&&b<=127||a>=224||a===198&&[18,19].includes(b)||a===192&&b===0) return 'host';
+    }else if(!/^[a-z0-9.-]+$/.test(host)){
+      return 'host';
     }
-    return /^[a-z0-9.-]+$/.test(host);
-  } catch { return false; }
+  } catch { return 'format'; }
 }
+export function publicUrl(raw:string):boolean{return publicUrlIssue(raw)===undefined;}
 export class DeepSeekSearchProvider implements SearchProvider {
   constructor(private credential:string|(()=>string), private cfg:()=>Config, private http:typeof fetch=fetch) {}
   private async check(response:Response,operation:'SEARCH'|'FETCH',key:string){

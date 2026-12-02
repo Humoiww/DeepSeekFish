@@ -30,7 +30,7 @@ test('cash reset retains held/unknown, later settlements and refunds stay correc
   const result=f.ledger.resetCosts();assert.equal(result.clearedCny,f.ledger.receipt(done)!.amountCny);assert.equal(result.pendingCny,0.0078);assert.equal(result.uncertainCny,0.0068);assert.equal(result.retainedCny,0.0146);
   f.ledger.settle(held,{input:100,output:20});f.ledger.settleSearch(searchHeld,false);
   assert.equal(f.ledger.costSummary().pending,0);assert.equal(f.ledger.resetCosts().clearedCny,f.ledger.receipt(held)!.amountCny);
-  assert.equal(f.ledger.costSummary().used,0.0068);assert.equal(f.ledger.resetCosts().clearedCny,0);assert.equal(f.store.getMeta('budgetFault'),undefined);
+  assert.equal(f.ledger.costSummary().used,0.0068);assert.equal(f.ledger.resetCosts().clearedCny,0);
  }finally{f.cleanup();}
 });
 test('phone owner can reset through the gateway and real WebUI endpoint; bad bodies and unauthorized requests cannot reset',async()=>{

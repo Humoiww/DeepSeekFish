@@ -61,7 +61,6 @@ export interface ImageJobOptions extends ImageRequestText {cfg:Config;ledger:Led
 
 /** Cheap preflight, repeated atomically at dispatch. Does not enable any global switch. */
 export function checkImageCapacity(root:string,cfg:Config,ledger:Ledger,mock=false):void{
-  if(ledger.store.getMeta('budgetFault'))throw new FishError('BUDGET_USAGE_FAULT');
   if(!mock&&!fs.existsSync(safePath(root,'runtime/codex-home/auth.json')))throw new FishError('CODEX_PROJECT_LOGIN_REQUIRED');
   if(ledger.value('image')>=cfg.imageDaily)throw new FishError('IMAGE_BUDGET_EXHAUSTED');
   if(ledger.imageJobRunning())throw new FishError('CODEX_BUSY');

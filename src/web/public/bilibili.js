@@ -316,7 +316,7 @@
   const labels = {
     popular: '热门', search: '关键词搜索', up_videos: 'UP 投稿', video_info: '公开资料', owner: '主人备片', prepare: '肥鱼备片',
     queued: '排队中', leased: 'Windows 处理中', syncing: '同步文字观影包', unknown: '等待原任务回执', failed: '未完成', ready: '已就绪',
-    download: '下载视频', asr: '转写台词', align: '对齐台词', frames: '抽帧与去重', vision: '识别画面', pack: '整理观影包',
+    metadata: '查询视频资料', download: '下载视频', asr: '转写台词', align: '对齐台词', frames: '抽帧与去重', vision: '识别画面', pack: '整理观影包',
     downloading: '下载视频', transcribing: '转写台词', extracting_frames: '抽帧与去重', saving: '整理观影包',
   };
   let tab = 'account', nextVideo, videoTimer, videoLoading, listSignature, currentVideo, nextLine, defaultSettings, timelineToken = 0;
@@ -472,7 +472,7 @@
       ['maxSceneLines','逐幕最多台词行数','number',1,12], ['maxSceneSec','单幕最长秒数','number',5,90],
     ]],
     ['下载、抽帧与去重', [
-      ['maxDurationSec','视频时长上限（秒）','number',60,3600], ['maxHeight','下载分辨率上限','select',[360,480,720]],
+      ['maxDurationSec','视频时长上限（秒）','number',60,14400], ['maxHeight','下载分辨率上限','select',[360,480,720]],
       ['silentGapSec','无台词时的抽帧间隔（秒）','number',3,30], ['frameMaxWidth','抽帧最大宽度','select',[640,768,1024]],
       ['dedupHashDistance','去重哈希距离','number',0,20], ['dedupHistCorr','去重直方图相关阈值','number',0.8,1,0.001],
     ]],

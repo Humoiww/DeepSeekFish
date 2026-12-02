@@ -119,7 +119,7 @@ test('Chinese tool contexts fit remaining budget with official tokens, while act
  try{
   f.ledger.add('tokens',927529);f.ledger.add('tokens',927529,'g:g');let called=0;
   const provider={kind:'fixture',async complete(){called++;return {text:'收到',usage:{input:actual,output:2}};}};
-  await new BudgetedModel(provider,f.ledger,f.cfg).call('g','u',messages);assert.equal(called,1);assert.equal(f.ledger.value('tokens'),927529+actual+2);assert.equal(f.store.getMeta('budgetFault'),undefined);
+  await new BudgetedModel(provider,f.ledger,f.cfg).call('g','u',messages);assert.equal(called,1);assert.equal(f.ledger.value('tokens'),927529+actual+2);
   f.set({dailyCny:f.ledger.costSummary().used});
   assert.throws(()=>f.ledger.reserve('model','g','u',100,0),(e:any)=>e instanceof BudgetError&&e.remaining===0&&e.notice.includes('00:00'));
  }finally{f.cleanup();}

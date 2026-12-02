@@ -1,9 +1,12 @@
 import {OUTBOUND_VOICE_HINT} from '../src/character.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {createRequire} from 'node:module';
 import {fixture,assertPersonaLayout,assertVoiceHint,seedVoiceExamples} from './helpers.js';
 import {writePrivate} from '../src/paths.js';
 import {DailyNews,newsSlot,newsMemory,newsStatus} from '../src/qq/daily-news.js';
+import {OneBotTransport} from '../src/qq/onebot.js';
 import {MemoryJournal} from '../src/memory/journal.js';
 import {knowledgeSnapshot,updateKnowledge} from '../src/memory/knowledge.js';
 import {FishError,type ChatMessage} from '../src/types.js';
@@ -60,6 +63,51 @@ test('unknown QQ send outcome never auto-repeats; known connection failure retri
       if(code==='ONEBOT_ACTION_TIMEOUT'){assert.equal(state,'unknown');assert.equal(f.counts().sends,1);}
       else{assert.equal(state,'sent');assert.equal(f.counts().sends,2);}
     }finally{f.cleanup();}
+  }
+});
+test('daily news connection failure is recorded as not submitted and retries the exact saved draft',async()=>{
+  const f=setup();try{
+    const row=()=>f.store.db.prepare('SELECT state,error,draft,attempts FROM daily_news WHERE day=?').get('2026-11-03')!;
+    f.fail('DAILY_NEWS_CONNECT_FAILED');
+    await assert.rejects(f.daily().run(),/DAILY_NEWS_CONNECT_FAILED/);
+    const saved=row(),before=f.counts();
+    assert.equal(saved.state,'failed');
+    assert.equal(saved.error,'DAILY_NEWS_CONNECT_FAILED');
+    assert.equal(saved.attempts,1);
+    assert.equal(f.deliveries.length,0);
+    const [{receipt}]=JSON.parse(f.store.getMeta('unread-tool:daily-news:20002')!);
+    assert.equal(receipt.submissionStatus,'not_submitted');
+    assert.equal(receipt.requestSent,false);
+    assert.equal(receipt.deliveryStatus,'failed');
+
+    f.fail('');
+    assert.equal((await f.daily().run()).state,'sent');
+    assert.equal(row().draft,saved.draft);
+    assert.equal(row().attempts,2);
+    assert.equal(f.deliveries.length,1);
+    assert.equal(f.deliveries[0].text,JSON.parse(String(saved.draft)).text);
+    assert.deepEqual(f.counts(),{...before,sends:before.sends+1});
+  }finally{f.cleanup();}
+});
+test('a private news sender can check identity and send without requesting the group list',async()=>{
+  const {WebSocketServer}=createRequire(import.meta.url)('ws');
+  const server=new WebSocketServer({host:'127.0.0.1',port:0});
+  await once(server,'listening');
+  const f=setup(),actions:string[]=[];
+  const qq=new OneBotTransport(f.root,`ws://127.0.0.1:${server.address().port}`,'test-token',f.store,
+    async()=>{},g=>g==='private:20002',undefined,{refreshGroupNamesOnConnect:false});
+  server.on('connection',(socket:any)=>socket.on('message',(message:Buffer)=>{
+    const {action,echo}=JSON.parse(message.toString());actions.push(action);
+    const data=action==='get_login_info'?{user_id:10001}:action==='send_private_msg'?{message_id:99}:[];
+    socket.send(JSON.stringify({echo,status:'ok',retcode:0,data}));
+  }));
+  try{
+    assert.deepEqual(await qq.identity(),{userId:'10001'});
+    await qq.send({id:'news',group:'private:20002',user:'20002',text:'',at:morning,mentioned:false,event:'ordinary'},'今日新闻');
+    assert.deepEqual(actions,['get_login_info','send_private_msg']);
+  }finally{
+    qq.stop();for(const client of server.clients)client.terminate();
+    await new Promise<void>(resolve=>server.close(()=>resolve()));f.cleanup();
   }
 });
 test('active leases and stale submitting records cannot produce a duplicate message',async()=>{

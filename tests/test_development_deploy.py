@@ -10,26 +10,27 @@ spec = importlib.util.spec_from_file_location('development_deploy', SCRIPT)
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 TAILNET, TAILNET_SOCKET = deploy.OPTIONAL_SERVICES[0]
-WINDOWS, WINDOWS_SOCKET = deploy.OPTIONAL_SERVICES[1]
+WINDOWS, WINDOWS_SOCKET, WINDOWS_DEV_SOCKET = deploy.OPTIONAL_SERVICES[1]
 CAPTURE = 'deepseekfish-capture.service'
 CAPTURE_SOCKET = 'deepseekfish-capture.socket'
 
 
 class ReleaseUnitsTest(unittest.TestCase):
+    def select_units(self, states):
+        def system(command, *args, check=True):
+            loaded, active, enabled = states.get(args[-1], ('not-found', False, ''))
+            if command == 'show':
+                return SimpleNamespace(stdout=loaded + '\n')
+            if command == 'is-active':
+                return SimpleNamespace(returncode=0 if active else 3)
+            self.assertEqual(command, 'is-enabled')
+            return SimpleNamespace(stdout=enabled + '\n')
+
+        with patch.object(deploy, 'system', side_effect=system):
+            return deploy.release_units()
+
     def test_optional_units_use_service_or_socket_activation(self):
-        def select(states):
-            def system(command, *args, check=True):
-                loaded, active, enabled = states.get(args[-1], ('not-found', False, ''))
-                if command == 'show':
-                    return SimpleNamespace(stdout=loaded + '\n')
-                if command == 'is-active':
-                    return SimpleNamespace(returncode=0 if active else 3)
-                self.assertEqual(command, 'is-enabled')
-                return SimpleNamespace(stdout=enabled + '\n')
-
-            with patch.object(deploy, 'system', side_effect=system):
-                return deploy.release_units()
-
+        select = self.select_units
         base = list(deploy.SERVICES)
         self.assertEqual(select({}), (base, []))
         self.assertEqual(select({TAILNET: ('loaded', False, 'static'),
@@ -46,9 +47,26 @@ class ReleaseUnitsTest(unittest.TestCase):
         self.assertEqual(services, [*base, TAILNET, WINDOWS, CAPTURE])
         self.assertEqual(sockets, [TAILNET_SOCKET, WINDOWS_SOCKET, CAPTURE_SOCKET])
 
+    def test_windows_can_activate_with_only_the_primary_socket_loaded(self):
+        states = {WINDOWS: ('loaded', False, 'static'),
+                  WINDOWS_SOCKET: ('loaded', False, 'enabled')}
+        self.assertEqual(self.select_units(states),
+                         ([*deploy.SERVICES, WINDOWS], [WINDOWS_SOCKET]))
+
+    def test_either_loaded_windows_socket_activates_both(self):
+        sockets = [WINDOWS_SOCKET, WINDOWS_DEV_SOCKET]
+        inactive = ('loaded', False, 'disabled')
+        states = {WINDOWS: ('loaded', False, 'static'), WINDOWS_SOCKET: inactive, WINDOWS_DEV_SOCKET: inactive}
+        self.assertEqual(self.select_units(states), (list(deploy.SERVICES), []))
+        for socket in sockets:
+            for active, enabled in [(True, 'disabled'), (False, 'enabled')]:
+                with self.subTest(socket=socket, active=active, enabled=enabled):
+                    activated = {**states, socket: ('loaded', active, enabled)}
+                    self.assertEqual(self.select_units(activated), ([*deploy.SERVICES, WINDOWS], sockets))
+
     def test_rollback_restarts_recorded_units_and_checks_them(self):
         services = [*deploy.SERVICES, TAILNET, WINDOWS, CAPTURE]
-        sockets = [TAILNET_SOCKET, WINDOWS_SOCKET, CAPTURE_SOCKET]
+        sockets = [TAILNET_SOCKET, WINDOWS_SOCKET, WINDOWS_DEV_SOCKET, CAPTURE_SOCKET]
         info = {'services': services, 'sockets': sockets, 'qq_path': True,
                 'backup': '/unused', 'changes': [], 'base': 'before'}
         with (patch.object(deploy, 'system') as system, patch.object(deploy, 'json_write'),

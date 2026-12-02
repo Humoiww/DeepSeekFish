@@ -292,7 +292,7 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
     memory:{automaticDays:2,timezone:PROJECT_TIMEZONE,archive:'runtime/memory/days',persona:'personas/active.json'},
     imageLimits:{daily:config.imageDaily},codexQuota:quota.status(),agyQuota:readAgyQuota(root),deepseekBalance:balance.status(),
     capabilities:['会话文件列表','会话文本读写','明确请求后设计并生成单张图片',...(config.search?['公开搜索与网页读取']:[]),...(settings.codexQueue?['提交 Codex 待审任务']:[])],
-    budgets:{cost:ledger.costSummary(),dailyCny:cfg().dailyCny,groupDailyCny:cfg().groupDailyCny,usage:ledger.snapshot(),fault:budgetStore.getMeta('budgetFault')??null},
+    budgets:{cost:ledger.costSummary(),dailyCny:cfg().dailyCny,groupDailyCny:cfg().groupDailyCny,usage:ledger.snapshot()},
     tasks:tasks.list().map(t=>({id:t.id,sessionId:t.grp.slice(4),request:t.request,brief:t.brief,state:t.state,result:t.result})),active:active.size};}
   async function execute(s:Session,name:string,args:any,signal?:AbortSignal){
     if(!args||typeof args!=='object'||Array.isArray(args))throw new FishError('INVALID_TOOL_ARGS');
@@ -492,7 +492,7 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
       requestAgyQuotaRefresh(root);
       return readAgyQuota(root);
     },
-    resetImages:()=>{if(active.size)throw new FishError('IMAGE_RESET_BUSY_OR_UNCERTAIN');ledger.resetImages();return status();},
+    resetImages:()=>{if(active.size)throw new FishError('IMAGE_RESET_BUSY');ledger.resetImages();return status();},
     resetCosts:()=>{const costReset=ledger.resetCosts();return {...status(),costReset};},
     image:(sid:unknown,id:unknown)=>images.read(session(sid).id,id),workspace:(id:unknown)=>new SessionWorkspace(root,session(id).id)};
 }

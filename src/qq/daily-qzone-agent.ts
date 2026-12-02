@@ -68,9 +68,9 @@ export async function dailyQzoneAgent<T>(o:Options<T>):Promise<T>{
  try{
   for(let round=0;round<16;round++){
    o.guard();o.signal.throwIfAborted();context.compact(round,messages,tools);
-   const options={tools,signal:o.signal};
+   const options={tools,signal:o.signal,...(textOnly>=1?{requireTool:true}:{})};
    const guidance=[clockPrompt(o.now?.()),taskPrompt];
-   if(textOnly)guidance.push('前面的纯文字可当作草稿沿用或重写。纯文字不会保存草稿或发布动态。');
+   if(textOnly>=1)guidance.push('前面的纯文字可当作草稿沿用或重写。纯文字不会保存草稿或发布动态。现在必须调用工具推进。若文案与配图已确定，请直接调用 '+finalName+' 并传入 text 与 imageId。');
    const input:ChatMessage[]=[...messages,{role:'system',content:guidance.join('\n')},personaMessage];
    const privacy=new PromptNumberGuard(input,store,true,privateQQNumbers(cfg(),o.self,o.owner));
    const completion=await traceModel(trace,save,modelPayload(cfg(),input,cfg().maxOutputTokens,options),round,onReservation=>model.complete('private:'+o.owner,'daily-qzone',input,{...options,onReservation}));

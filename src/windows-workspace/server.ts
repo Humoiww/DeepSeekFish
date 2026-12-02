@@ -7,15 +7,15 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {FishError} from '../types.js';
 import {
- expectFields,functionNames,jobIdPattern,ownerPattern,workspaceArgs,workspaceCompletionLimit,workspacePage,
+ expectFields,functionNames,jobIdPattern,object,ownerPattern,qqFunctions,workspaceArgs,workspaceCompletionLimit,workspacePage,
  type FunctionName,type JsonObject,
 } from './protocol.js';
 import {videoFunctions,waitsForInteractiveVideoReceipt} from './video-protocol.js';
+import {boundedInteger,devFunctions,devOwner,devWritablePath} from './dev-protocol.js';
 import {WorkspaceQueue} from './queue.js';
 
 const digest=(text:string)=>createHash('sha256').update(text).digest();
 const compatibleTimeout=60_000;
-const shortWaitMs=1800;
 
 class HttpProblem extends Error{
  constructor(readonly status:number,readonly code:string,message:string){super(message);}
@@ -70,14 +70,22 @@ function http(handler:(req:IncomingMessage,res:ServerResponse)=>Promise<void>,id
  return server;
 }
 
-async function capabilities(request:IncomingMessage):Promise<FunctionName[]>{
- if(!hasBody(request))return ['demo.echo'];
- const {capabilities}=expectFields(await readJson(request,8192),['capabilities']);
- if(capabilities===undefined)return ['demo.echo'];
- if(!Array.isArray(capabilities)||capabilities.length>64||capabilities.some(name=>typeof name!=='string'||name.length>128)){
+function capabilities(value:unknown):FunctionName[]{
+ if(!Array.isArray(value)||value.length>64||value.some(name=>typeof name!=='string'||name.length>128)){
   throw new HttpProblem(400,'invalid_capabilities','Send a capabilities array of function names.');
  }
- return functionNames.filter(name=>capabilities.includes(name));
+ return functionNames.filter(name=>value.includes(name));
+}
+
+async function claimOptions(request:IncomingMessage){
+ const input=hasBody(request)?expectFields(await readJson(request,128*1024),['capabilities','supportedCapabilities','workerInfo']):{};
+ const {capabilities:offered,supportedCapabilities,workerInfo}=input;
+ if(workerInfo!==undefined&&(!object(workerInfo)||Buffer.byteLength(JSON.stringify(workerInfo))>4096)){
+  throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
+ }
+ const claimable=offered===undefined?(supportedCapabilities===undefined?capabilities(['demo.echo']):[]):capabilities(offered);
+ const supported=supportedCapabilities===undefined?claimable:capabilities(supportedCapabilities);
+ return {claimable,supported,workerInfo:workerInfo??null};
 }
 
 function waitForReceipt(events:EventEmitter,id:string,response:ServerResponse,waitMs:number){
@@ -94,10 +102,14 @@ function waitForReceipt(events:EventEmitter,id:string,response:ServerResponse,wa
  });
 }
 
-export function workspaceBridge(queue:WorkspaceQueue,{peer,token,now=Date.now}:{peer:string;token:string;now?:()=>number}){
+export function workspaceBridge(queue:WorkspaceQueue,{
+ peer,token,now=Date.now,shortWaitMs=1800,interactiveVideoWaitMs=8000,
+}:{peer:string;token:string;now?:()=>number;shortWaitMs?:number;interactiveVideoWaitMs?:number}){
  const expected=digest('Bearer '+token);
  let lastWorkerPoll:number|undefined;
  let workerCapabilities:FunctionName[]=[];
+ let claimableCapabilities:FunctionName[]=[];
+ let workerInfo:JsonObject|null=null;
  const workerOnline=(name?:FunctionName)=>lastWorkerPoll!==undefined&&now()-lastWorkerPoll<=compatibleTimeout&&
   (name===undefined||workerCapabilities.includes(name));
  const events=new EventEmitter();
@@ -112,10 +124,12 @@ export function workspaceBridge(queue:WorkspaceQueue,{peer,token,now=Date.now}:{
    return json(response,200,{ok:true,protocolVersion:1,serverTime:new Date(now()).toISOString()});
   }
   if(request.method==='POST'&&request.url==='/v1/jobs/claim'){
-   const supported=await capabilities(request);
+   const state=await claimOptions(request);
    lastWorkerPoll=now();
-   workerCapabilities=supported;
-   const claimed=queue.claim(supported);
+   workerCapabilities=state.supported;
+   claimableCapabilities=state.claimable;
+   workerInfo=state.workerInfo;
+   const claimed=queue.claim(claimableCapabilities);
    if(claimed)return json(response,200,claimed);
    response.writeHead(204,{'Cache-Control':'no-store'});
    response.end();
@@ -144,7 +158,8 @@ export function workspaceBridge(queue:WorkspaceQueue,{peer,token,now=Date.now}:{
 
  const local=http(async(request,response)=>{
   if(request.method==='GET'&&request.url==='/v1/status'){
-   return json(response,200,{ok:true,protocolVersion:1,workerOnline:workerOnline(),capabilities:workerCapabilities,progress:queue.progress()});
+   return json(response,200,{ok:true,protocolVersion:1,workerOnline:workerOnline(),
+    capabilities:qqFunctions.filter(name=>workerCapabilities.includes(name)),progress:queue.progress({excludeOwner:devOwner})});
   }
   const route=request.url??'';
   if(request.method!=='POST'||!['/v1/submit','/v1/status','/v1/video-submit','/v1/video-status'].includes(route)){
@@ -173,10 +188,47 @@ export function workspaceBridge(queue:WorkspaceQueue,{peer,token,now=Date.now}:{
   const receipt=read(id);
   const pending=video?['queued','leased'].includes(String(receipt.status)):'pending' in receipt&&receipt.pending===true;
   if(!pending||!workerOnline(name)||('deliveryStatus' in receipt&&receipt.deliveryStatus==='unknown'))return json(response,200,receipt);
-  await waitForReceipt(events,id,response,waitsForInteractiveVideoReceipt(name)?8000:shortWaitMs);
+  await waitForReceipt(events,id,response,waitsForInteractiveVideoReceipt(name)?interactiveVideoWaitMs:shortWaitMs);
   if(!response.destroyed)json(response,200,read(id));
  },15_000);
- return {remote,local};
+
+ const dev=http(async(request,response)=>{
+  const route=request.url;
+  if(request.method==='GET'&&route==='/v1/status'){
+   return json(response,200,{ok:true,protocolVersion:1,workerOnline:workerOnline(),capabilities:workerCapabilities,
+    claimableCapabilities,workerInfo,progress:queue.progress({owner:devOwner}),activeJobs:queue.activeJobs(16,devOwner)});
+  }
+  if(request.method!=='POST')throw new HttpProblem(404,'not_found','No development workspace route matches this request.');
+  const read=(id:string)=>queue.devReceipt(devOwner,id,workerOnline);
+  if(route==='/v1/dev/status'){
+   const {jobId}=expectFields(await readJson(request),['jobId']);
+   if(typeof jobId!=='string'||!jobIdPattern.test(jobId))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
+   return json(response,200,read(jobId.toLowerCase()));
+  }
+  if(route==='/v1/dev/jobs'){
+   const {limit=20}=expectFields(await readJson(request),['limit']);
+   return json(response,200,{ok:true,jobs:queue.listJobs(devOwner,boundedInteger(limit,1,50))});
+  }
+  if(route==='/v1/dev/submit'){
+   const {requestId,function:requested,args,waitMs=shortWaitMs}=expectFields(await readJson(request),['requestId','function','args','waitMs']);
+   const wait=boundedInteger(waitMs,0,10_000);
+   const name=requested==='workspace.fs'?requested:devFunctions.find(name=>name===requested);
+   if(!name||typeof requestId!=='string'||!/^[a-f0-9]{64}$/.test(requestId))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
+   if(name==='workspace.fs'){
+    const parsed=workspaceArgs(args);
+    if(parsed.op==='write_text'||parsed.op==='mkdir'||parsed.op==='delete'||parsed.op==='move')devWritablePath(parsed.path);
+    if(parsed.op==='move')devWritablePath(parsed.destination);
+   }
+   const id=queue.submit(devOwner,requestId,name,args);
+   const receipt=read(id);
+   if(!wait||receipt.status==='succeeded'||receipt.status==='unknown')return json(response,200,receipt);
+   await waitForReceipt(events,id,response,wait);
+   if(!response.destroyed)json(response,200,read(id));
+   return;
+  }
+  throw new HttpProblem(404,'not_found','No development workspace route matches this request.');
+ },15_000);
+ return {remote,local,dev};
 }
 
 function tailnetIPv4(ip:string){
@@ -184,28 +236,40 @@ function tailnetIPv4(ip:string){
  return net.isIPv4(ip)&&first===100&&second>=64&&second<=127;
 }
 
+export function workspaceSocketFds(count:number,names?:string){
+ if(count===1&&names!=='dev')return {qq:3};
+ const descriptors=names?.split(':')??[];
+ if(count===2&&descriptors.length===2&&descriptors.includes('qq')&&descriptors.includes('dev')){
+  return {qq:3+descriptors.indexOf('qq'),dev:3+descriptors.indexOf('dev')};
+ }
+ throw new Error('Windows workspace requires the qq socket and, when installed, the named dev socket');
+}
+
 async function main(){
  const host=process.env.FISH_WINDOWS_WORKSPACE_BIND??'',peer=process.env.FISH_WINDOWS_WORKSPACE_PEER??'';
  const port=Number(process.env.FISH_WINDOWS_WORKSPACE_PORT??17865);
  const credentials=process.env.CREDENTIALS_DIRECTORY,state=process.env.STATE_DIRECTORY;
  if(!tailnetIPv4(host)||!tailnetIPv4(peer)||host===peer||!Number.isInteger(port)||port<1024||port>65535||
-    !credentials||!state||Number(process.env.LISTEN_PID)!==process.pid||Number(process.env.LISTEN_FDS)!==1){
+    !credentials||!state||Number(process.env.LISTEN_PID)!==process.pid){
   throw new Error('Windows workspace requires a private state directory, credential, local socket activation and explicit Tailnet endpoints');
  }
+ const fds=workspaceSocketFds(Number(process.env.LISTEN_FDS),process.env.LISTEN_FDNAMES);
  const token=fs.readFileSync(path.join(credentials,'worker-token'),'utf8').trim();
  if(!/^[a-f0-9]{64}$/.test(token))throw new Error('Invalid Windows workspace worker token');
  const queue=new WorkspaceQueue(path.join(state,'jobs.sqlite'));
- const {local,remote}=workspaceBridge(queue,{peer,token});
+ const {local,remote,dev}=workspaceBridge(queue,{peer,token});
+ const servers=fds.dev===undefined?[local,remote]:[local,remote,dev];
  const stop=async()=>{
-  await Promise.all([local,remote].map(server=>new Promise<void>(resolve=>{
+  await Promise.all(servers.map(server=>new Promise<void>(resolve=>{
    server.close(()=>resolve());
    server.closeAllConnections();
   })));
   queue.close();
  };
  try{
-  const ready=[once(local,'listening'),once(remote,'listening')];
-  local.listen({fd:3});
+  const ready=servers.map(server=>once(server,'listening'));
+  local.listen({fd:fds.qq});
+  if(fds.dev!==undefined)dev.listen({fd:fds.dev});
   remote.listen(port,host);
   await Promise.all(ready);
  }catch(error){

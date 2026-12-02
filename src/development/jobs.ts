@@ -179,6 +179,7 @@ export class Jobs{
   const files=job.agySummary?.changedFiles??[];
   const changed=files.length?' · 改动 '+files.slice(0,4).join('、')+(files.length>4?' 等 '+files.length+' 个文件':''):'';
   const status=job.agySummary?.sitePushed?'小屋已推送 '+job.agySummary.siteCommit+'，Cloudflare 发布待核对':
+   job.agySummary?.target==='windows_workspace'?(job.phase==='done'?'Windows 工作区验收通过':'Windows 工作区任务待处理'):
    verified?'已上线 '+revision.slice(0,12):'未上线';
   const text=(job.goal.slice(0,180)+' · '+status+changed)
    .replace(/\s+/g,' ').trim().slice(0,600);

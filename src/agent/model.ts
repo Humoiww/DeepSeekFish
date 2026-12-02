@@ -113,7 +113,10 @@ function parseCompletion(data:any,prefix:string,providerOutputDefault=false,cfg?
       typeof message.reasoning_content==='string'&&message.reasoning_content.length<=131072){
       reasoning.set(calls,{connection:connectionIdentity(cfg),content:message.reasoning_content});
     }
-    return {text,usage,...(calls?.length?{tool_calls:calls}:{}),...(typeof data.id==='string'?{responseId:data.id}:{}),...(typeof data.choices[0].finish_reason==='string'?{finishReason:data.choices[0].finish_reason}:{})};
+    const reasoningText=[message.reasoning_content,message.reasoning]
+      .find((value):value is string=>typeof value==='string'&&!!value.trim())?.trim().slice(0,16384)
+      .replace(/[\uD800-\uDBFF]$/u,'').trimEnd();
+    return {text,usage,...(reasoningText?{reasoning:reasoningText}:{}),...(calls?.length?{tool_calls:calls}:{}),...(typeof data.id==='string'?{responseId:data.id}:{}),...(typeof data.choices[0].finish_reason==='string'?{finishReason:data.choices[0].finish_reason}:{})};
 }
 
 export type OpenCodeRateLimit={lastRateLimitedAt:number;retryAfterMs?:number;reason:string};

@@ -45,20 +45,46 @@
   const timelineToolNames={get_tieba_replies:'查看贴吧回复',get_tieba_account:'查看贴吧账号',get_tieba_sections:'查看贴吧分区',
     check_tieba_publication:'复查贴吧发言',send_file:'发送文件',request_development:'交给 Neon小猫处理',activity_chain_start:'建立连续任务链',
     get_person:'读取 QQ 资料',get_qzone:'访问 QQ 空间',read_qq_quote:'查看 QQ 引用',download_qq_attachment:'下载 QQ 附件',view_qq_attachment:'查看 QQ 附件',
-    activity_chain_status:'查询自己的任务链'};
+    activity_chain_status:'查询自己的任务链',video_watch_next:'观看视频',video_inspect_frame:'查看视频画面细节',
+    record_video_reactions:'记录观影感想'};
   const textValue=value=>typeof value==='string'?value.trim():'';
+  const watchedVideo=event=>event.type==='tool'&&event.name==='video_watch_next'&&event.result?.ok===true;
+  const videoSegment=({startSec,endSec})=>Number.isFinite(startSec)&&Number.isFinite(endSec)&&startSec>=0&&endSec>=startSec;
+  const legacyVideoReflection=event=>event.type==='video-reactions'||
+    event.type==='model'&&event.result?.phase==='video_reaction'||
+    event.type==='tool'&&event.name==='record_video_reactions';
+  function videoTime(seconds){
+    const ms=Math.round(seconds*1000),hours=Math.floor(ms/3600000);
+    const minutes=String(Math.floor(ms/60000)%60).padStart(2,'0');
+    const rest=String(Math.floor(ms/1000)%60).padStart(2,'0')+'.'+String(ms%1000).padStart(3,'0');
+    return (hours?hours+':':'')+minutes+':'+rest;
+  }
   function activityLink(...candidates){
     for(const candidate of candidates){
       if(typeof candidate!=='string'||!/^https?:\/\//i.test(candidate))continue;
       try{const url=new URL(candidate);if(!url.username&&!url.password)return url;}catch{}
     }
   }
-  function describeTool(event){
+  function describeTool(event,afterWatch,reaction){
     if(event.qqAccess){
       const visit=event.qqAccess;
       return {title:visit.label,text:visit.text,url:activityLink(visit.url),at:event.at,state:event.state,status:'已有 QQ 访问回执'};
     }
     const args=event.args??{},result=event.result??{};
+    if(watchedVideo(event)){
+      const {bvid,page,startSec,endSec,watchedLines,totalLines,finished}=result;
+      const segment=videoSegment(result);
+      const progress=Number.isSafeInteger(watchedLines)&&Number.isSafeInteger(totalLines)&&totalLines>0;
+      const title=[segment?'观看片段':'观影回执',bvid,Number.isSafeInteger(page)?'P'+page:''].filter(Boolean).join(' · ');
+      const text=[segment?videoTime(startSec)+'–'+videoTime(endSec):'',
+        progress?'已看 '+watchedLines+' / '+totalLines+' 行':''].filter(Boolean).join(' · ');
+      return {title,text,afterWatch,reaction,watch:segment,at:event.at,state:event.state,status:finished?'已到片尾':undefined};
+    }
+    if(event.name==='write_curiosity'&&event.state==='completed'&&typeof result.id==='string'&&
+      Number.isSafeInteger(result.version)&&result.removed!==true&&textValue(result.content)){
+      const title=['写入好奇心日志',textValue(result.title)].filter(Boolean).join(' · ');
+      return {title,text:result.content,at:event.at,state:event.state,status:'已保存 · 版本 '+result.version};
+    }
     const publication=publicationActions.has(event.name),message=messageActions.has(event.name);
     let title=timelineToolNames[event.name]||toolNames[event.name]||event.name;
     if(event.name==='publish_tieba')title=args.action==='thread'||result.action==='thread'?'发贴吧主题':
@@ -87,7 +113,7 @@
     const issue=textValue(result.issue?.reason)||textValue(result.error)||textValue(result.unavailable?.[0]?.error);
     return {title,state,status,text,issue,url,linkTitle:page?textValue(result.title):textValue(result.forum?.name),at:event.at};
   }
-  function timelineEntry({title,state,status,text,issue,url,linkTitle,at}){
+  function timelineEntry({title,state,status,text,issue,url,linkTitle,at,watch,afterWatch,reaction}){
     const item=node('li','activity-flow-entry'),heading=node('div','activity-flow-heading');
     heading.append(node('strong','',title));
     if(state){const badge=tag(state);if(status)badge.textContent=status;heading.append(badge);}
@@ -98,6 +124,26 @@
       link.href=url.href;link.target='_blank';link.rel='noopener noreferrer';item.append(link);
     }
     if(text)item.append(node('p','activity-flow-text',text));
+    if(watch){
+      if(reaction?.text){
+        item.append(node('p','activity-step-meta','观影感想 · '+date(reaction.at).slice(-8)));
+        item.append(node('p','activity-flow-text',reaction.text));
+      }
+      if(!afterWatch&&!reaction?.text)item.append(node('p','activity-step-meta','尚无后续模型回执。'));
+      if(afterWatch){
+        const {at:nextAt,output,actions,reasoning,thought,toolCount,watchCount,finishReason,error}=afterWatch;
+        const parts=['下一轮模型',Number.isSafeInteger(output)?'输出 '+output+' token':'',
+          error||(finishReason==='length'?'达到输出上限':''),!reasoning&&!thought?'正文为空':'',
+          actions.length?'接着调用 '+actions.join('、'):''];
+        item.append(node('p','activity-step-meta',parts.filter(Boolean).join(' · ')));
+        if((reasoning||thought)&&toolCount>1){
+          item.append(node('p','activity-step-meta',watchCount>1?'同一条模型回执对应 '+watchCount+' 个观影片段。':'这轮模型还收到了其他工具结果。'));
+        }
+        const time=date(nextAt).slice(-8);
+        if(reasoning)item.append(node('strong','activity-step-meta','看完后的思考 · '+time),node('p','activity-flow-thought',reasoning));
+        if(thought)item.append(node('strong','activity-step-meta','看完后的原话 · '+time),node('p','activity-flow-text',thought));
+      }
+    }
     if(issue)item.append(node('p','activity-flow-issue',issue));
     return item;
   }
@@ -105,6 +151,24 @@
     const details=node('details','activity-block activity-flow');
     details.open=true;details.append(node('summary','','回复 / 结果'));
     const final=textValue(record.reply);
+    const recordedReactions=new Map();
+    for(const event of record.events)if(event.type==='video-reactions'&&Array.isArray(event.result)){
+      for(const reaction of event.result)if(textValue(reaction?.text))recordedReactions.set(reaction.watchCallId,{...reaction,at:event.at});
+    }
+    const events=record.events.filter(event=>!legacyVideoReflection(event));
+    const watchReplies=new Map(),attachedThoughts=new Set();
+    let precedingTools=[];
+    for(const event of events){
+      if(event.type==='tool')precedingTools.push(event);
+      if(event.type!=='model')continue;
+      const {text,reasoning,toolCalls,finishReason,error}=event.result??{};
+      const watches=precedingTools.filter(tool=>watchedVideo(tool)&&videoSegment(tool.result));
+      const reply={thought:textValue(text),reasoning:textValue(reasoning),at:event.at,output:event.usage?.output,
+        actions:Array.isArray(toolCalls)?toolCalls:[],toolCount:precedingTools.length,watchCount:watches.length,finishReason,error};
+      for(const watch of watches)watchReplies.set(watch,reply);
+      if(watches.length&&(reply.thought||reply.reasoning))attachedThoughts.add(event);
+      precedingTools=[];
+    }
     const displayedText=new Set();let entries,round;
     function add(entry,nextRound){
       if(!entries||round!==nextRound){
@@ -115,16 +179,18 @@
       }
       entries.append(timelineEntry(entry));
       if(entry.text)displayedText.add(entry.text);
+      if(entry.afterWatch?.thought)displayedText.add(entry.afterWatch.thought);
     }
-    for(const event of record.events){
+    for(const event of events){
       const nextRound=Number.isSafeInteger(event.round)?event.round:round;
       if(event.type==='model'){
+        if(attachedThoughts.has(event))continue;
         const text=textValue(event.result?.text);
         if(text||event.state==='failed'){
           const title=!text?'模型返回错误':record.kind==='web'&&text===final?'网页回复':'当时的想法';
           add({title,text,issue:event.result?.error,at:event.at,state:event.state==='failed'?'failed':undefined},nextRound);
         }
-      }else if(event.type==='tool')add(describeTool(event),nextRound);
+      }else if(event.type==='tool')add(describeTool(event,watchReplies.get(event),recordedReactions.get(event.callId)),nextRound);
       else if(event.type==='event'&&record.kind==='chain'){
         add({title:event.name,state:event.state,text:textValue(event.result?.text),issue:textValue(event.result?.error),url:activityLink(event.result?.url),at:event.at},nextRound);
       }
@@ -172,16 +238,17 @@
       for(const reply of r.corpusLikes??[]){const row=node('div','corpus-toolbar');row.append(node('span','hint',reply.preview),window.corpusReplyButton({activityId:r.id,sourceKey:reply.sourceKey},reply.liked));box.append(row);}
       if(r.kind==='development')box.append(node('p','activity-detail-meta','任务 '+r.id.slice('development:'.length)+' · 更新于 '+date(r.updated)));
       box.append(block(r.kind==='image'?'生图提示词':'问题 / 任务',r.title,true));
-      const failures=r.events.filter(e=>e.state==='failed');
+      const events=r.events.filter(event=>!legacyVideoReflection(event));
+      const failures=events.filter(e=>e.state==='failed');
       if(failures.length)box.append(block('失败位置与原因',failures.map(failureSummary).join('\n\n'),true));
       const timeline=activityTimeline(r);if(timeline)box.append(timeline);
       if(r.kind!=='development')box.append(node('p','activity-detail-meta',r.usage.known?'已记录输入 '+number(r.usage.input)+' + 输出 '+number(r.usage.output)+' = '+number(r.usage.total)+' token':r.usage.unreportedCalls?'模型没有返回 token 用量，实际消耗未确认。':'这条记录没有保存 DeepSeek token 用量。'));
       if(r.usage.known||r.usage.calls)box.append(usagePanel(r.usage));
       if(r.related.length){const related=node('div','activity-related');related.append(node('span','','关联生图记录：'));for(const id of r.related){const b=node('button','quiet-button',id.slice(6,14)+' ↗');b.type='button';b.onclick=()=>openDetail(id);related.append(b);}box.append(related);}
       if(r.kind==='image')void previewImage(r.id,box,version);
-      box.append(node('h3','',r.events.length?'调用与动作':'没有保存调用明细'));
-      if(r.events.some(e=>e.type==='model'))box.append(node('p','activity-detail-meta','每个动作列出关联模型调用的用量。同次调用的多个动作共享这笔用量，总计只加一次；工具返回内容计入后续模型输入。'));
-      for(const [i,e] of r.events.entries()){
+      box.append(node('h3','',events.length?'调用与动作':'没有保存调用明细'));
+      if(events.some(e=>e.type==='model'))box.append(node('p','activity-detail-meta','每个动作列出关联模型调用的用量。同次调用的多个动作共享这笔用量，总计只加一次；工具返回内容计入后续模型输入。'));
+      for(const [i,e] of events.entries()){
         const step=node('details','activity-step'),summary=node('summary'),name=toolNames[e.name]||e.name;
         const title=node('span','activity-step-title',name+(e.type==='tool'?' · '+e.name:e.modelCall?' · 调用 #'+e.modelCall:''));
         if(e.type==='model'||e.type==='tool'){

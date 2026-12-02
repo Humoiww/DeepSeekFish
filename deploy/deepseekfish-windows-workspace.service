@@ -1,8 +1,8 @@
 [Unit]
 Description=DeepSeekFish Windows workspace bridge
 Requires=deepseekfish-windows-workspace.socket
-After=deepseekfish-windows-workspace.socket tailscaled.service network-online.target
-Wants=network-online.target
+After=deepseekfish-windows-workspace.socket deepseekfish-windows-workspace-dev.socket tailscaled.service network-online.target
+Wants=network-online.target deepseekfish-windows-workspace-dev.socket
 
 [Service]
 Type=exec

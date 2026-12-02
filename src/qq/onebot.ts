@@ -85,7 +85,8 @@ export class OneBotTransport implements Transport {
   private namesPending?:Promise<{id:string;name:string}[]>;
   constructor(private root:string,private url:string,private token:string,private store:Store,
     private inbound:(m:Message)=>Promise<void>,private allowed:(group:string)=>boolean,
-    private connect:(url:string)=>WebSocket=url=>new WebSocket(url)) {validateOneBotUrl(url);}
+    private connect:(url:string)=>WebSocket=url=>new WebSocket(url),
+    private options:{refreshGroupNamesOnConnect?:boolean}={}) {validateOneBotUrl(url);}
   start():void{void this.open().catch(()=>{});}
   private open():Promise<void>{
     if(this.stopped)return Promise.reject(new ProviderError('ONEBOT_STOPPED',{stage:'connect_onebot',requestSent:false}));
@@ -100,7 +101,7 @@ export class OneBotTransport implements Transport {
         const self=id(data?.user_id);if(!self)throw new FishError('ONEBOT_LOGIN_INVALID');
         this.self=self;this.lastSeen=Date.now();this.status='connected';clearTimeout(this.handshake);settled=true;
         this.store.audit('qq','','ONEBOT_CONNECTED');resolve();
-        void this.refreshGroupNames().catch(()=>{});
+        if(this.options.refreshGroupNamesOnConnect!==false)void this.refreshGroupNames().catch(()=>{});
         this.heartbeat=setInterval(()=>{if(Date.now()-this.lastSeen>90000)ws.close();},30000);this.heartbeat.unref();
       }).catch(()=>{fail();ws.close();});});
       ws.addEventListener('message',e=>{

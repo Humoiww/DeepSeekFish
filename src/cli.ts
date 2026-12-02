@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from './app.js';
 import { projectRoot, prepare, loadConfig, loadSecrets } from './config.js';
 import { safePath, writePrivate } from './paths.js';
 import { FishError, codeOf } from './types.js';
+import { ProviderError } from './diagnostics.js';
 import { adminServer } from './admin/server.js';
 import { bind } from './qq/adapter.js';
 import { OneBotTransport,onebotCredential } from './qq/onebot.js';
@@ -47,10 +49,28 @@ async function main():Promise<void>{
       if(app.cfg().qqTransport!=='onebot')throw new FishError('DAILY_NEWS_NEEDS_ONEBOT');
       // No incoming QQ handler in this scheduled sender. The normal bot stays
       // connected in its own service and shares the existing atomic ledger.
-      qq=new OneBotTransport(root,app.cfg().onebotUrl,onebotCredential(root),app.store,async()=>{},g=>g==='private:'+settings.owner&&app.cfg().privateUsers.includes(settings.owner));
+      const createSender=()=>new OneBotTransport(root,app.cfg().onebotUrl,onebotCredential(root),app.store,async()=>{},
+        g=>g==='private:'+settings.owner&&app.cfg().privateUsers.includes(settings.owner),undefined,{refreshGroupNamesOnConnect:false});
+      let sender=qq=createSender();
+      const identity=async()=>{
+        for(let attempt=1;;attempt++){
+          try{
+            if(attempt===2)sender=qq=createSender();
+            return await sender.identity();
+          }
+          catch(e){
+            const cause=codeOf(e);
+            app.store.audit('daily-news-connect','',cause);
+            console.error('DeepSeekFish daily-news preflight '+JSON.stringify({attempt,cause,requestSent:false}));
+            if(attempt===2)throw new ProviderError('DAILY_NEWS_CONNECT_FAILED',{requestSent:false,cause});
+            sender.stop();
+            await delay(500);
+          }
+        }
+      };
       const search=new SearchService(new DeepSeekSearchProvider(()=>deepseekCredential(root),app.cfg),app.ledger,app.cfg);
-      const sender=qq,daily=new DailyNews(root,app.store,app.cfg,app.model,search,{async send(m,text){
-        try{await sender.inspect();}catch(e){app.store.audit('daily-news-connect','',codeOf(e));throw new FishError('DAILY_NEWS_CONNECT_FAILED');}
+      const daily=new DailyNews(root,app.store,app.cfg,app.model,search,{identity,async send(m,text){
+        await identity();
         await sender.send(m,text);
       }});
       const result=action==='remember'?await daily.remember():await daily.run();

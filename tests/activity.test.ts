@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {once} from 'node:events';
+import {runInNewContext} from 'node:vm';
 import {fixture} from './helpers.js';
 import {createWebApp} from '../src/web/app.js';
 import {webServer} from '../src/web/server.js';
@@ -11,6 +12,51 @@ import {MockImageProvider} from '../src/image/provider.js';
 const imageId='11111111-1111-4111-8111-111111111111',at=Date.parse('2026-11-03T08:00:00+08:00');
 const call=(id:string,name:string,args:any)=>({id,type:'function',function:{name,arguments:JSON.stringify(args)}});
 function log(root:string,folder:string,name:string,value:unknown){const dir=path.join(root,'runtime/logs',folder);fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,name+'.json'),JSON.stringify(value));}
+test('activity shows the next real reasoning and original words under the viewed clips',()=>{
+ const asset=fs.readFileSync(new URL('../../src/web/public/activity.js',import.meta.url),'utf8');
+ type Element={tag:string;className:string;text:string;children:Element[]};
+ const node=(tag:string,className='',text='')=>{
+  const children:Element[]=[];
+  return {tag,className,text,children,append:(...items:Element[])=>children.push(...items)};
+ };
+ const render=runInNewContext(asset.replace('  function stats(t){','  globalThis.render=activityTimeline;return;\n  function stats(t){')+'\nrender',
+  {document:{addEventListener(){}},node}) as (record:unknown)=>Element;
+ const watch=(callId:string,startSec:number)=>({type:'tool',name:'video_watch_next',callId,result:{
+  ok:true,bvid:'BV18m1KzeEbi',page:1,startSec,endSec:startSec+8,watchedLines:8,totalLines:60,
+ }});
+ const reason='听到门外有动静。\n<img src=x onerror=alert(1)>';
+ const text='刚才那幕好安静。';
+ const timeline=render({kind:'exploration',reply:text,events:[
+  {type:'model',round:0,result:{}},
+  watch('one',10),{type:'tool',name:'browse_page',result:{}},watch('two',20),
+  {type:'model',state:'failed',result:{phase:'video_reaction',error:'VIDEO_REACTION_MISSING'}},
+  {type:'video-reactions',result:[{watchCallId:'one',text:'历史感想'},{watchCallId:'two',error:'VIDEO_REACTION_MISSING'}]},
+  {type:'model',round:1,usage:{output:184},result:{text:'',reasoning:reason,toolCalls:['video_watch_next']}},
+  watch('three',40),
+  {type:'model',round:2,result:{reasoning:'想知道下一幕会发生什么。',text,toolCalls:['read_curiosity']}},
+  {type:'tool',name:'read_curiosity',result:{}},
+  {type:'tool',name:'video_watch_next',callId:'at-end',result:{ok:true,bvid:'BV18m1KzeEbi',page:1,finished:true}},
+  {type:'model',round:3,result:{reasoning:'非观影轮思考',text:''}},
+ ]});
+ const descendants=(element:Element):Element[]=>[element,...element.children.flatMap(descendants)];
+ const all=descendants(timeline),cards=all.filter(element=>element.tag==='li'&&
+  element.children[0]?.children[0]?.text.startsWith('观看片段'));
+ assert.equal(cards.length,3);
+ for(const card of cards.slice(0,2)){
+  const entries=descendants(card);
+  assert.ok(entries.some(element=>element.className==='activity-flow-thought'&&element.text===reason));
+  assert.ok(entries.some(element=>element.text.includes('输出 184 token · 接着调用 video_watch_next')));
+  assert.ok(entries.some(element=>element.text.includes('对应 2 个观影片段')));
+ }
+ assert.ok(descendants(cards[0]).some(element=>element.text==='历史感想'));
+ const recent=descendants(cards[2]);
+ assert.ok(recent.some(element=>element.text.startsWith('看完后的思考')));
+ assert.ok(recent.some(element=>element.text.startsWith('看完后的原话')));
+ assert.ok(recent.some(element=>element.text===text));
+ assert.equal(all.filter(element=>element.text===text).length,1);
+ assert.equal(all.filter(element=>element.text===reason).length,2);
+ assert.ok(!all.some(element=>element.tag==='img'||element.text.includes('VIDEO_REACTION_MISSING')||element.text==='非观影轮思考'));
+});
 function sample(){return {request:'下载参考图再画一张',conversation:'private:20002',startedAt:at,finishedAt:at+3000,state:'completed',trace:[
  {round:0,usage:{input:100,output:20,cachedInput:60,uncachedInput:40},toolCalls:[call('s','search_web',{query:'参考图'}),call('d','download_image',{url:'https://example.com/image.png?token=secret-download'})]},
  {tool:'search_web',result:{results:[]}}, {tool:'download_image',result:{images:[{error:'WEB_BODY_TOO_LARGE'},{saved:true}]}},

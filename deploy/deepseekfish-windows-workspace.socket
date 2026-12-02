@@ -3,6 +3,7 @@ Description=DeepSeekFish private Windows workspace submissions
 
 [Socket]
 ListenStream=/run/deepseekfish-windows-workspace.sock
+FileDescriptorName=qq
 SocketUser=root
 SocketGroup=deepseekfish
 SocketMode=0660

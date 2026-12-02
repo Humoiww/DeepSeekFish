@@ -120,6 +120,8 @@ dialog{max-height:calc(var(--app-height,100dvh) - 24px);overflow-y:auto;overscro
 .activity-flow-heading {display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px;font-size:13px}
 .activity-flow-heading time {font-size:11px;font-variant-numeric:tabular-nums}
 .activity-flow-text,.activity-flow-issue {margin:4px 0 0;font-size:13px;line-height:1.6;white-space:pre-wrap}
+.activity-flow-entry>strong.activity-step-meta {display:block;margin-top:8px}
+.activity-flow-thought {margin:4px 0 0;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--soft);font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;max-height: min(24rem,48vh);overflow:auto;overscroll-behavior:contain}
 .activity-flow-issue {color:#944a3d;font-size:12px}
 .activity-flow-link {display:inline-block;margin-top:4px;color:var(--green);font-size:13px;text-underline-offset:2px}
 

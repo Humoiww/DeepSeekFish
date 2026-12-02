@@ -58,6 +58,8 @@ export class NativeBridgeCodex{
    ...(model?{model}:{}),...(effort?{config:{model_reasoning_effort:effort}}:{}),
    developerInstructions:this.options.target==='inkfishchan_site'?
     '在肥鱼的小屋网站仓库工作，只修改 public/ 静态资源。保留已有未提交改动。桥接器负责验收和发布，不得自行暂存、提交、推送、运行部署或修改 Git 配置。':
+    this.options.target==='windows_workspace'?
+    '只在本轮临时目录准备文件，通过 winws 访问获授权的 Windows 工作区范围。主仓库及 VPS 部署不属于本轮修改范围。保留供 Neon 核对的 Windows 作业回执。':
     '按本轮授权规格在主仓库工作。保留已有未提交改动，只修改发布白名单内的文件。不要部署、提交 Git、修改开发后台或重复执行整套构建测试。主人可以在原生 Codex 界面补充要求或打断本轮。',
   };
   let reply:any;

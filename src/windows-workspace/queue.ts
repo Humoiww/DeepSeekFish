@@ -3,6 +3,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {isDeepStrictEqual} from 'node:util';
 import {FishError} from '../types.js';
 import {functionPolicies,object,readText,workspacePage,type FunctionName,type JsonObject,type Page} from './protocol.js';
+import {videoFunctions} from './video-protocol.js';
 
 type Row={
  id:string;owner:string;request_key:string;function_name:FunctionName;args_json:string;result_json:string|null;
@@ -11,6 +12,9 @@ type Row={
 };
 const leaseMs=60_000;
 const modelMetadataLimit=16*1024;
+const progressOf=(row:Pick<Row,'progress_json'>):JsonObject|null=>row.progress_json?JSON.parse(row.progress_json):null;
+const createdAt=(row:Pick<Row,'created_at'>)=>new Date(row.created_at).toISOString();
+const finishedAt=(row:Pick<Row,'finished_at'>)=>row.finished_at===null?undefined:new Date(row.finished_at).toISOString();
 
 export class WorkspaceQueue{
  private readonly db:DatabaseSync;
@@ -38,6 +42,7 @@ export class WorkspaceQueue{
    );
    CREATE INDEX IF NOT EXISTS windows_jobs_claim
     ON windows_jobs(function_name,created_at) WHERE result_json IS NULL;
+   CREATE INDEX IF NOT EXISTS windows_jobs_owner_recent ON windows_jobs(owner,created_at);
   `);
   const columns=this.db.prepare('PRAGMA table_info(windows_jobs)').all();
   if(!columns.some(column=>column.name==='progress_json'))this.db.exec('ALTER TABLE windows_jobs ADD COLUMN progress_json TEXT');
@@ -52,6 +57,10 @@ export class WorkspaceQueue{
   const pageJson=page===undefined?null:JSON.stringify(workspacePage(page));
   this.db.exec('BEGIN IMMEDIATE');
   try{
+   if((name==='dev.logs'||name==='dev.cancel')&&
+     !this.db.prepare('SELECT 1 FROM windows_jobs WHERE id=? AND owner=?').get(String(args.targetJobId),owner)){
+    throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
+   }
    const prior=this.db.prepare('SELECT * FROM windows_jobs WHERE owner=? AND request_key=?').get(owner,requestKey) as Row|undefined;
    if(prior&&(prior.function_name!==name||prior.args_json!==argsJson||prior.page_json!==pageJson))throw new FishError('WINDOWS_WORKSPACE_REQUEST_CONFLICT');
    const preparing=name==='video.prepare'&&!prior?this.db.prepare(`
@@ -121,22 +130,55 @@ export class WorkspaceQueue{
   return {jobId:id,leaseExpiresAt:new Date(expires).toISOString()};
  }
 
- private delivery(row:Row){
+ private delivery(row:Pick<Row,'lease_expires_at'|'lease_token'|'idempotent_retryable'>){
   const expired=row.lease_expires_at!==null&&row.lease_expires_at<=this.now();
   return !row.lease_token||expired&&row.idempotent_retryable?'queued':expired?'unknown':'leased';
  }
 
- progress(){
+ progress({owner,excludeOwner}:{owner?:string;excludeOwner?:string}={}){
   const row=this.db.prepare(`
-   SELECT * FROM windows_jobs WHERE progress_json IS NOT NULL AND result_json IS NULL AND lease_expires_at>?
+   SELECT id,function_name,progress_json FROM windows_jobs
+   WHERE progress_json IS NOT NULL AND result_json IS NULL AND lease_expires_at>:now
+    AND (:owner IS NULL OR owner=:owner) AND (:excludeOwner IS NULL OR owner<>:excludeOwner)
    ORDER BY lease_expires_at DESC LIMIT 1
-  `).get(this.now()) as Row|undefined;
-  return row?{jobId:row.id,function:row.function_name,progress:JSON.parse(row.progress_json!)}:null;
+  `).get({now:this.now(),owner:owner??null,excludeOwner:excludeOwner??null}) as
+   Pick<Row,'id'|'function_name'|'progress_json'>|undefined;
+  return row?{jobId:row.id,function:row.function_name,progress:progressOf(row)}:null;
+ }
+
+ activeJobs(limit=16,owner?:string){
+  const rows=this.db.prepare(`
+   SELECT id,function_name,progress_json,created_at,lease_expires_at FROM windows_jobs
+   WHERE result_json IS NULL AND lease_expires_at>? AND (? IS NULL OR owner=?)
+   ORDER BY lease_expires_at DESC,rowid DESC LIMIT ?
+  `).all(this.now(),owner??null,owner??null,limit) as Pick<Row,'id'|'function_name'|'progress_json'|'created_at'|'lease_expires_at'>[];
+  return rows.map(row=>({jobId:row.id,function:row.function_name,status:'leased',progress:progressOf(row),
+   createdAt:createdAt(row),leaseExpiresAt:new Date(row.lease_expires_at!).toISOString()}));
+ }
+
+ devReceipt(owner:string,id:string,workerOnline:boolean|((name:FunctionName)=>boolean)){
+  const row=this.row(id);
+  if(!row||row.owner!==owner)throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
+  return {...this.summary(row),ok:true,workerOnline:typeof workerOnline==='boolean'?workerOnline:workerOnline(row.function_name),
+   ...(row.result_json===null?{}:{result:JSON.parse(row.result_json) as JsonObject})};
+ }
+
+ listJobs(owner:string,limit:number){
+  const rows=this.db.prepare(`
+   SELECT id,function_name,progress_json,created_at,finished_at,lease_token,lease_expires_at,idempotent_retryable
+   FROM windows_jobs WHERE owner=? ORDER BY created_at DESC,rowid DESC LIMIT ?
+  `).all(owner,limit) as Omit<Row,'owner'|'request_key'|'args_json'|'page_json'|'result_json'>[];
+  return rows.map(row=>this.summary(row));
+ }
+
+ private summary(row:Omit<Row,'owner'|'request_key'|'args_json'|'page_json'|'result_json'>){
+  return {jobId:row.id,function:row.function_name,status:row.finished_at===null?this.delivery(row):'succeeded',
+   progress:progressOf(row),createdAt:createdAt(row),finishedAt:finishedAt(row)};
  }
 
  videoReceipt(owner:string,id:string,workerOnline:boolean){
   const row=this.row(id);
-  if(!row||row.owner!==owner||row.function_name==='workspace.fs'||row.function_name==='demo.echo'){
+  if(!row||row.owner!==owner||!videoFunctions.some(name=>name===row.function_name)){
    throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
   }
   const job={jobId:id,function:row.function_name,workerOnline,progress:row.progress_json?JSON.parse(row.progress_json):null};

@@ -12,12 +12,19 @@ export function decodeAgyChanges(result:AgyTurnResult,taskId:string){
    result.outcome!=='approved'&&result.changes.length||
    !Number.isSafeInteger(result.codexRetries)||result.codexRetries<0||
    result.steered!==undefined&&(!Array.isArray(result.steered)||result.steered.some(receipt=>!receipt||typeof receipt.source!=='string'||!/^[a-f0-9]{64}$/.test(receipt.source)||typeof receipt.turnId!=='string'||!taskIdPattern.test(receipt.turnId)))||
-   result.outcome==='approved'&&(result.summary?.verdict!=='approve'||!result.summary.buildPassed||!result.summary.testPassed)||
+   result.outcome==='approved'&&(result.summary?.verdict!=='approve'||
+    (result.summary.target==='windows_workspace'?result.summary.windowsVerified!==true:!result.summary.buildPassed||!result.summary.testPassed))||
    result.conversationId!==undefined&&(typeof result.conversationId!=='string'||!conversationPattern.test(result.conversationId))){
   throw new FishError('DEV_AGY_INVALID_RESPONSE');
  }
  const summary=result.summary;
- if(summary?.target==='inkfishchan_site'){
+ if(summary?.target==='windows_workspace'){
+  if(result.changes.length||summary.decision!=='delegate_codex'||!['approved','escalated'].includes(result.outcome)||
+    typeof summary.windowsVerified!=='boolean'||summary.siteCommit!==undefined||summary.sitePushed!==undefined||
+    summary.siteUrl!==undefined||summary.patchArchive!==undefined)throw new FishError('DEV_AGY_INVALID_RESPONSE');
+ }else if(summary?.windowsVerified!==undefined){
+  throw new FishError('DEV_AGY_INVALID_RESPONSE');
+ }else if(summary?.target==='inkfishchan_site'){
   const succeeded=result.outcome==='approved';
   if(result.changes.length||summary.decision!=='delegate_codex'||summary.sitePushed!==succeeded||
     summary.siteUrl!==inkfishchanSiteUrl||

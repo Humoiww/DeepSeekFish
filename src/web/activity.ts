@@ -67,7 +67,7 @@ function traceRecord(r:RecordItem,trace:any[]){
   let currentModel:Step|undefined;
   const diagnostic=(e:any)=>e.diagnostic??(e.diagnostics?.length?e.diagnostics:undefined)??(e.error==='INTERNAL_ERROR'?{missing:true,message:'旧版本只保存了 INTERNAL_ERROR，没有保留原始异常，无法从该记录恢复具体原因。'}:undefined);
   const recordModel=(e:any,calls:any[])=>{
-    currentModel={type:'model',name:e.provider==='opencode_go'?'OpenCode Go':'DeepSeek',modelCall:e.notRequested?undefined:r.usage.calls+1,round:e.round,at:e.startedAt,durationMs:e.durationMs,request:e.request,diagnostic:diagnostic(e),usage:e.notRequested?undefined:addUsage(r,e.usage),state:e.error?'failed':e.state??'completed',result:{text:e.assistant??e.text??'',finishReason:e.finishReason,error:e.error,responseId:e.responseId,billing:e.billing,reservation:e.reservation,notRequested:e.notRequested,provider:e.provider,model:e.model,fallbackFrom:e.fallbackFrom,toolCalls:calls?.map((c:any)=>c.function?.name??c.name)}};
+    currentModel={type:'model',name:e.provider==='opencode_go'?'OpenCode Go':'DeepSeek',modelCall:e.notRequested?undefined:r.usage.calls+1,round:e.round,at:e.startedAt,durationMs:e.durationMs,request:e.request,diagnostic:diagnostic(e),usage:e.notRequested?undefined:addUsage(r,e.usage),state:e.error?'failed':e.state??'completed',result:{text:e.assistant??e.text??'',reasoning:typeof e.reasoning==='string'&&e.reasoning?e.reasoning:undefined,finishReason:e.finishReason,error:e.error,responseId:e.responseId,billing:e.billing,reservation:e.reservation,notRequested:e.notRequested,provider:e.provider,model:e.model,fallbackFrom:e.fallbackFrom,phase:e.phase,toolCalls:calls?.map((c:any)=>c.function?.name??c.name)}};
     if(e.reservation?.state==='unknown')r.usage.unconfirmedTokens+=finite(e.reservation.reservedTokens??e.reservation.retainedTokens);
     r.events.push(currentModel);
   };
@@ -77,6 +77,7 @@ function traceRecord(r:RecordItem,trace:any[]){
     if(isModel)recordModel(e,calls);
     if(e.contextInput)r.events.push({type:'context',name:'本轮输入规模',round:e.round,result:e.contextInput});
     if(e.continuation)r.events.push({type:'context',name:'探索继续提示',round:e.round,result:e.continuation});
+    if(Array.isArray(e.videoReactions))r.events.push({type:'video-reactions',name:'观影感想',round:e.round,at:e.finishedAt,result:e.videoReactions});
     if(e.name!=='model_usage'&&Array.isArray(calls))for(const c of calls){const name=c.function?.name??'unknown';count(r,name);r.events.push({type:'tool',name,callId:c.id,round:e.round,args:obj(c.function?.arguments),state:'pending',modelCall:currentModel?.modelCall});}
     if(e.tool&&Object.hasOwn(e,'result')){
       let step=r.events.find(s=>s.type==='tool'&&(e.callId?s.callId===e.callId:s.name===e.tool&&s.state==='pending'));
@@ -94,7 +95,7 @@ function traceRecord(r:RecordItem,trace:any[]){
       const duplicate=(e.phase==='run'||e.phase==='turn')&&r.events.some(s=>s.result?.error===e.error&&s.state==='failed');
       if(!duplicate){r.errors++;if(!isModel)r.events.push({type:'error',name:String(e.error),state:'failed',round:e.round,diagnostic:diagnostic(e),result:e});}
     }
-    if(e.assistant&&!calls?.length&&!e.error)r.reply=e.assistant;
+    if(e.assistant&&!calls?.length&&!e.error&&e.phase!=='video_reaction')r.reply=e.assistant;
     if(e.name&&e.name!=='model_usage'){
       let step=e.callId?r.events.find(s=>s.type==='tool'&&s.callId===e.callId):undefined;
       if(!step){step={type:'tool',name:e.name};count(r,e.name);r.events.push(step);}

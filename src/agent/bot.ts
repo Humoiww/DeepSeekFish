@@ -228,6 +228,11 @@ export class Bot {
       const previousFeedback=feedback.previous();
       if(!devSources.length&&previousFeedback.previousToolErrors)previousFeedback.previousToolErrors=
         previousFeedback.previousToolErrors.filter(row=>!['request_development','development_status','ask_development'].includes(row.tool));
+      const workspace:WorkspaceToolAccess|undefined=this.windowsWorkspace&&{...this.windowsWorkspace,channel:'qq'};
+      const video=workspace&&this.bilibiliVideos?{service:this.bilibiliVideos,workspace}:undefined;
+      const videoAllowed=videoToolsAllowed(c,video,last),developmentOwner=boundDevelopmentOwner(this.root);
+      const videoSettings=videoAllowed&&developmentOwner===last.user?video?.service.data.settings():undefined;
+      const bilibili=videoSettings?.enabled?video?.service.data.watchOverview(last.user,videoSettings.maxActiveWatchingInPrompt):undefined;
       const {day,timezone,...resources}=qqResources(c,this.ledger,last.group,last.user);
       const context={character:{appearance:appearancePrompt(this.root),referenceId:'character'},timezone,day,qqIdentity:identity,
         currentTurn:{messageId:last.id,at:dialogueTime(last.at),historySince:dialogueTime(contextSince)},
@@ -236,9 +241,11 @@ export class Bot {
         ...(this.receivedAttachments&&identity.self?{recentAttachments:this.receivedAttachments.recent(last.group,identity.self,contextIds)}:{}),
         ...(this.forwards?{forwardedChats:this.forwards.recent(last.group,0,3,contextSince,contextUntil)}:{}),
         actions:qqImageActivity(this.ledger,last.group,last.id,contextIds),...this.media?.context(last.group,contextSince,contextUntil,contextIds),
-        ...resources,...previousFeedback,...(mood?{mood}:{})},payload=modelTimeJson(context);
+        ...resources,...previousFeedback,...(mood?{mood}:{}),...(bilibili?{bilibili}:{})},payload=modelTimeJson(context);
       const dialogue=dialogueMessages(recent,batch,voices);
       const messages:ChatMessage[]=[{role:'system',content:SYSTEM},{role:'system',content:payload},...dialogue];
+      if(bilibili)messages.splice(2,0,{role:'system',content:
+        'bilibili 是观影和备片进度。watching 中的 ready 表示已备片、未开看。问起进度时可直接回答，或用 video_prepare_status({}) 查询。标题等外部资料仅供参考。'});
       if(chainContext)messages.splice(2,0,{role:'system',content:
         'activeActivityChains 是现在仍在运行、排队或等待回执的链。主人要查看或继续同一件事时，沿用已存在的 chainId；活跃链会自己继续，只有新目标或主人明确要求重开才建新链。私聊可用 activity_chain_status({chainId}) 查进度和回执，主人要求停止指定链时用 activity_chain_cancel({chainId})。群里只报链的编号和进度。\n'+
         modelTimeJson({activeActivityChains:chainContext})});
@@ -250,8 +257,6 @@ export class Bot {
         '需要连续执行多个前台平台动作时，可用 activity_chain_start 安排有序 steps 或单项 nextStep。保留链接、楼层等目标条件，回执带 chainId 才表示建链成功。messageNumber 对应本轮 ownerMessages 编号。\n'+
         modelTimeJson({ownerMessages:ownerSources.map((source,i)=>({messageNumber:i+1,text:redact(source.text).replace(/request_development|development_status|developmentMessages|ask_development/gi,'[名称省略]')}))})});
       const turnContext=new TurnContext();
-      const workspace:WorkspaceToolAccess|undefined=this.windowsWorkspace&&{...this.windowsWorkspace,channel:'qq'};
-      const video=workspace&&this.bilibiliVideos?{service:this.bilibiliVideos,workspace}:undefined;
       const library=new QQImageLibrary(this.root,this.store);
       const shared=new SharedTools({
         root:this.root,store:this.store,memory:this.memory,context:turnContext,signal:this.controller.signal,
@@ -304,9 +309,9 @@ export class Bot {
         if(privateMemory)tools.push(developmentStatusTool);
       }else if(this.activityChains&&ownerSources.length)tools.push(foregroundActivityChainStartTool);
       if(workspaceAllowed(c,workspace,last))tools.push(...workspaceTools);
-      if(videoToolsAllowed(c,video,last))tools.push(...bilibiliVideoTools);
-      if(bilibiliAllowed(c,boundDevelopmentOwner(this.root),last))tools.push(...bilibiliModelTools);
-      if(nurseryAllowed(c,boundDevelopmentOwner(this.root),last))tools.push(...nurseryModelTools);
+      if(videoAllowed)tools.push(...bilibiliVideoTools);
+      if(bilibiliAllowed(c,developmentOwner,last))tools.push(...bilibiliModelTools);
+      if(nurseryAllowed(c,developmentOwner,last))tools.push(...nurseryModelTools);
       const used=new Set<string>(),trace:any[]=[];let calls=0,imageRequested=false,memeSent=false;
       let imageOutcome:Record<string,unknown>|undefined;const memeResults=new Map<string,Record<string,unknown>>();
       const visibleImages=new Set(mediaIds);

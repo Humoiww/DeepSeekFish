@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { once } from 'node:events';
 import { fixture } from './helpers.js';
+import { dayKey } from '../src/budget/ledger.js';
 import { CodexQuotaMonitor,normalizeQuota,quotaPolicy,type QuotaReader } from '../src/codex/quota.js';
 import { CodexRateLimitError,rateLimitFailure } from '../src/codex/rate-limit.js';
 import { createWebApp } from '../src/web/app.js';
@@ -40,11 +41,11 @@ test('monitor preserves quota and provider observations without blocking image r
     assert.equal(rateLimitFailure({message:'429 fake text'}),undefined);
   }finally{await monitor.close();f.cleanup();}
 });
-test('local reset retains reservations, attempts and unrelated usage, and refuses active/unknown leases',()=>{
+test('local reset retains reservations, attempts and unrelated usage, and waits for active leases',()=>{
   const f=fixture();try{
     const general=f.ledger.reserve('codex','g','u',0,0,1000);f.ledger.settle(general,undefined,200);
     const pair=f.ledger.reserveImageJob('web:test','u',1000);
-    assert.throws(()=>f.ledger.resetImages(),/BUSY_OR_UNCERTAIN/);
+    assert.throws(()=>f.ledger.resetImages(),/IMAGE_RESET_BUSY/);
     f.ledger.settle(pair.codex,undefined,300);f.ledger.settle(pair.image);
     assert.equal(f.ledger.value('codexMs'),500);f.ledger.resetImages();
     assert.equal(f.ledger.value('image'),0);assert.equal(f.ledger.value('imageAttempts'),1);assert.equal(f.ledger.value('codex'),1);assert.equal(f.ledger.value('codexMs'),200);
@@ -54,9 +55,13 @@ test('local reset retains reservations, attempts and unrelated usage, and refuse
     f.store.db.prepare("UPDATE reservations SET state='unknown' WHERE id=?").run(held);
     assert.doesNotThrow(()=>f.ledger.resetImages());
     const image=f.ledger.reserveImageJob('web:test','u',1000);
-    f.store.db.prepare("UPDATE reservations SET state='unknown' WHERE id=?").run(image.image);
-    f.ledger.settle(image.codex);
-    assert.throws(()=>f.ledger.resetImages(),/BUSY_OR_UNCERTAIN/);
+    f.store.db.prepare("UPDATE reservations SET state='unknown' WHERE id IN (?,?)").run(image.image,image.codex);
+    const yesterday=dayKey(Date.now()-86_400_000);
+    f.store.db.prepare('UPDATE reservations SET day=? WHERE id IN (?,?)').run(yesterday,image.image,image.codex);
+    f.store.db.prepare('UPDATE image_jobs SET day=? WHERE codex_id=?').run(yesterday,image.codex);
+    assert.doesNotThrow(()=>f.ledger.resetImages());
+    assert.equal((f.store.db.prepare("SELECT count(*) AS n FROM reservations WHERE id IN (?,?) AND state='unknown'")
+      .get(image.image,image.codex) as {n:number}).n,2);
   }finally{f.cleanup();}
 });
 test('image day cap is independent of Codex quota and task/time caps; real 429 is reported without locking later requests',async()=>{

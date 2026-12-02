@@ -9,18 +9,21 @@ import {PromptNumberGuard,privateQQNumbers} from '../agent/prompt-numbers.js';
 import {validateToolArguments} from '../agent/shared-tools.js';
 import {INNER_VOICE_HINT,personalityPrompt} from '../character.js';
 import {curiositySummaryPrompt} from '../prompts.js';
-import {diagnosticSafe,errorDiagnostic} from '../diagnostics.js';
-import {ensureCuriositySchema,readCuriosity,writeCuriosity,curiosityPublicText} from '../exploration/state.js';
+import {diagnosticSafe,errorDiagnostic,ProviderError} from '../diagnostics.js';
+import {ensureCuriositySchema,readCuriosity,writeCuriosity,curiosityPublicText,validateCuriosityFields} from '../exploration/state.js';
 import {makeDir,writeActivityLogAtomic} from '../paths.js';
 import {qqSpeakerLabel} from '../qq/speaker.js';
 import {redact,type Store} from '../storage/db.js';
-import {FishError,codeOf,type ChatMessage,type ModelTool} from '../types.js';
+import {FishError,type ChatMessage,type ModelTool} from '../types.js';
 import {groupName} from './group-names.js';
 import {MemoryJournal} from './journal.js';
 
 const string={type:'string'};
+const maxSummaryChars=4000,maxSummarySources=8;
 const tools:ModelTool[]=[
- {type:'function',function:{name:'save_curiosity_summary',description:'有值得记住的想法时，保存一条简短、转述的公开好奇心日志；可用 id/version 修订现有条目。',parameters:{type:'object',properties:{title:{type:'string',maxLength:200},content:{type:'string',maxLength:4000,description:INNER_VOICE_HINT},id:string,version:{type:'integer'},sources:{type:'array',maxItems:8,items:string}},required:['title','content'],additionalProperties:false}}},
+ {type:'function',function:{name:'save_curiosity_summary',description:'有值得记住的想法时，保存一条简短、转述的公开好奇心日志。新建时省略 id 和 version。',parameters:{type:'object',properties:{title:{type:'string',maxLength:200},content:{type:'string',maxLength:maxSummaryChars,description:INNER_VOICE_HINT},id:string,
+  version:{type:'integer',description:'修订时原样填写 recentCuriosity 中该条目已保存的 version。新版本由系统在保存成功后生成。'},
+  sources:{type:'array',maxItems:maxSummarySources,items:string,description:'完整的公开 HTTP 或 HTTPS 网址，可省略。'}},required:['title','content'],additionalProperties:false}}},
  {type:'function',function:{name:'skip_curiosity_summary',description:'没有值得记录的内容时跳过，不必凑日志。',parameters:{type:'object',properties:{},additionalProperties:false}}},
 ];
 type Speech={seq:number;observed:number;text:string};
@@ -103,7 +106,10 @@ export class CuriositySummaryWorker{
   const {conversation,lock}=claim,signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(90000)]);
   const guard=()=>{
    signal.throwIfAborted();const live=this.cfg();
-   if(!live.enabled||!live.curiosityAutoSummary||!conversationAllowed(live,conversation))throw new FishError('CURIOSITY_SUMMARY_DISABLED');
+   if(!live.enabled||!live.curiosityAutoSummary)
+    throw new ProviderError('CURIOSITY_SUMMARY_DISABLED',{reason:'自动整理已停用，本轮没有保存。'});
+   if(!conversationAllowed(live,conversation))
+    throw new ProviderError('CURIOSITY_SUMMARY_DISABLED',{reason:'当前会话的自动整理授权已撤回，本轮没有保存。'});
    const row=this.store.db.prepare('SELECT lock,lease FROM curiosity_summary_watermarks WHERE conversation=?').get(conversation);
    if(row?.lock!==lock||Number(row.lease)<=this.now())throw new FishError('CURIOSITY_SUMMARY_LEASE_LOST');
    if(this.speeches(conversation)[0]?.seq!==claim.seq)throw new FishError('CURIOSITY_SUMMARY_NEW_SPEECH');
@@ -144,10 +150,11 @@ export class CuriositySummaryWorker{
       args=toolArgs(call.function.arguments);validateToolArguments(tool,args);guard();
       if(call.function.name==='skip_curiosity_summary'){this.store.transaction(finish);output={ok:true,skipped:true};}
       else{
-       if(typeof args.title!=='string'||typeof args.content!=='string'||args.title.length>200||args.content.length>4000||args.sources!==undefined&&(!Array.isArray(args.sources)||args.sources.length>8||args.sources.some((url:unknown)=>typeof url!=='string')))throw new FishError('CURIOSITY_ENTRY_INVALID');
+       const sources=args.sources===undefined?[]:args.sources;
+       validateCuriosityFields(args.title,args.content,sources,maxSummaryChars,maxSummarySources);
        const accounts=privateQQNumbers(this.cfg(),conversation,...rows.map(row=>String(row.actor))).filter((account):account is string=>!!account);
        const privacy=new PromptNumberGuard(input,this.store,true,accounts);
-       const fields={...args,title:curiosityPublicText(args.title,accounts),content:curiosityPublicText(args.content,accounts),sources:args.sources??[]};
+       const fields={...args,title:curiosityPublicText(args.title,accounts),content:curiosityPublicText(args.content,accounts),sources};
        // Known public source links remain usable; account numbers in URLs
        // are checked before persistence along with every public text field.
        privacy.text(JSON.stringify(fields));
@@ -163,7 +170,7 @@ export class CuriositySummaryWorker{
     if(completed){state='completed';return;}
    }
    throw new FishError('CURIOSITY_SUMMARY_DECISION_STALLED');
-  }catch(error){state=signal.aborted?'cancelled':'failed';trace.push({phase:'run',error:codeOf(error),diagnostic:errorDiagnostic(error)});}
+  }catch(error){state=signal.aborted?'cancelled':'failed';trace.push({phase:'run',...toolFailure(error,'save_curiosity_summary'),diagnostic:errorDiagnostic(error)});}
   finally{
    finishedAt=this.now();
    save();

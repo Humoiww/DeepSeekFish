@@ -22,9 +22,10 @@ import {agyQuotaTtlMs,allowedBridgePath,allowedSitePath,bridgeRoots,cancelSchema
 type BridgeOptions={
  appRoot:string;stateDir:string;agyBin:string;codexSocket:string;codexModel?:string;codexEffort?:string;model?:string;effort:string;
  sourceDir?:string;siteDir?:string;nativeAgy?:string;nativeCodex?:string;
+ windowsDevSocket?:string;
  stageTimeout:number;codexTimeout:number;maxRetries:number;
 };
-type ProcessKind='agy'|'verify'|'site_git';
+type ProcessKind='agy'|'verify'|'site_git'|'winws';
 type Invocation={command:string;args:string[];cwd:string;env:NodeJS.ProcessEnv;kind:ProcessKind};
 type Runner=(invocation:Invocation)=>Invocation;
 type Active={id:string;stage:AgyStage;startedAt:number;controller:AbortController;recentEvents:BridgeEvent[];
@@ -37,6 +38,7 @@ type Snapshot=Map<string,Entry>;
 type Verification={
  code:{exit:number|null;timedOut:boolean};build?:Execution;test?:Execution;
  violations:string[];status:string;stat:string;diff:string;siteChecks?:string[];
+ windowsChecks?:{jobId:string;function:string;createdAt:string;finishedAt:string;exitCode?:number}[];
 };
 type EditTarget={kind:'main_repo';installed:Snapshot}|{kind:'inkfishchan_site';site:AgySite};
 
@@ -51,9 +53,10 @@ const siteCodexFile='site-codex-thread.json';
 const siteFolder='humoi-forge-InkFishChan';
 const maxSiteFileBytes=10*1024*1024;
 const maxSiteChangeBytes=20*1024*1024;
+const windowsDevSocket='/run/deepseekfish-windows-dev.sock';
 const agySessionSettings=JSON.stringify({
  agentMode:'plan',enableTerminalSandbox:false,
- permissions:{ask:[],allow:['command(*)','unsandboxed(*)']},
+ permissions:{ask:[],allow:['command(*)']},
 });
 
 const gitEnv={PATH:'/usr/bin:/bin',LANG:'C.UTF-8',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0'};
@@ -64,6 +67,50 @@ const policy=[
  '闲聊和现有功能直接答复，需求有歧义就先问。确需改码且已授权时给 Codex 明确规格，详细实现留给 Codex。',
  '遵守 AGENTS.md 与 docs/project-conventions.md。分诊和评审只读，凭据、账号资料和宿主配置不属于授权。上线以实际回执为准。',
 ].join('\n');
+
+export function isolateAgy(invocation:Invocation,codexSocket:string,home=homedir()):Invocation{
+ const {command,args,cwd,env}=invocation;
+ const agyState=path.join(home,'.gemini');
+ const privateDirs=['/run','/tmp','/var/tmp'];
+ const isPrivate=(file:string)=>privateDirs.some(dir=>file.startsWith(dir+'/'));
+ const codexDir=path.dirname(codexSocket);
+ // Hide host sockets and processes before running the CLI or any command it spawns.
+ // The Windows development socket is still available to the bridge and native Codex.
+ return {...invocation,command:'/usr/bin/bwrap',args:[
+  '--unshare-user','--disable-userns','--unshare-pid','--unshare-ipc','--cap-drop','ALL','--die-with-parent','--new-session',
+  '--ro-bind','/','/','--proc','/proc','--dev','/dev',
+  ...privateDirs.flatMap(dir=>['--tmpfs',dir]),
+  ...(!privateDirs.includes(codexDir)&&!isPrivate(codexDir)?['--tmpfs',codexDir]:[]),
+  '--bind-try',agyState,agyState,
+  ...(isPrivate(cwd)?['--ro-bind',cwd,cwd]:[]),
+  '--chdir',cwd,'--setenv','TMPDIR','/tmp','--unsetenv','SSH_AUTH_SOCK',
+  '--setenv','FISH_WINDOWS_DEV_SOCKET','/run/windows-dev-unavailable.sock',
+  '--',command,...args,
+ ],env};
+}
+
+async function windowsStatus(socketPath:string,signal:AbortSignal){
+ try{
+  const response=await new Promise<IncomingMessage>((resolve,reject)=>{
+   http.get({socketPath,path:'/v1/status',signal:AbortSignal.any([signal,AbortSignal.timeout(1500)])},resolve)
+    .once('error',reject);
+  });
+  if(response.statusCode!==200){response.destroy();return {available:false};}
+  const chunks:Buffer[]=[];
+  let bytes=0;
+  for await(const chunk of response as AsyncIterable<Buffer>){
+   bytes+=chunk.length;
+   if(bytes>64*1024)return {available:false};
+   chunks.push(chunk);
+  }
+  const status=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if(status.ok!==true||typeof status.workerOnline!=='boolean')return {available:false};
+  return {available:true,workerOnline:status.workerOnline};
+ }catch{
+  signal.throwIfAborted();
+  return {available:false};
+ }
+}
 
 function gitTask(cwd:string,args:string[],diff=false){
  const result=spawnSync('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','core.quotePath=false',...args],{
@@ -214,7 +261,7 @@ function run(invocation:Invocation,input:string,timeoutMs:number,signal:AbortSig
   };
   child.stdout.setEncoding('utf8').on('data',(part:string)=>{
    output=(output+part).slice(-limit);
-   if(invocation.kind==='agy')return;
+   if(invocation.kind==='agy'||invocation.kind==='winws')return;
    lines(stdout,part,row=>processEvent('验证输出',row));
   });
   child.stderr.setEncoding('utf8').on('data',(part:string)=>{
@@ -230,7 +277,7 @@ function run(invocation:Invocation,input:string,timeoutMs:number,signal:AbortSig
   child.once('close',(code,exitSignal)=>{
    cleanup();
    if(!stderr.discard)processEvent('进程诊断',stderr.text);
-   if(invocation.kind!=='agy'&&!stdout.discard)processEvent('验证输出',stdout.text);
+   if(invocation.kind!=='agy'&&invocation.kind!=='winws'&&!stdout.discard)processEvent('验证输出',stdout.text);
    const after=oomKills();
    const oomKilled=before!==undefined&&after!==undefined&&after>before;
    if(oomKilled)processEvent('内存诊断','systemd cgroup 记录到 OOM kill（'+before+' → '+after+'）');
@@ -331,7 +378,7 @@ class Bridge {
   const invocation:Invocation={kind:'agy',command:agyBin,args:['-p','/quota','--print-timeout','30s'],cwd:sourceDir??appRoot,env:process.env};
   const result=(async()=>{
    try{
-    const read=await run(this.launch(invocation),'',35_000,controller.signal,16*1024,()=>{});
+    const read=await run(this.launch(isolateAgy(invocation,this.options.codexSocket)),'',35_000,controller.signal,16*1024,()=>{});
     if(read.timedOut)throw new FishError('DEV_AGY_QUOTA_TIMEOUT');
     if(read.code!==0)throw new FishError('DEV_AGY_QUOTA_FAILED');
     this.quota=parseAgyQuota(read.output);
@@ -404,10 +451,13 @@ class Bridge {
   const {lastDelivery,...input}=request;
   const cwd=this.options.sourceDir??this.options.appRoot;
   const siteDir=this.options.siteDir??path.join(cwd,siteFolder);
+  const status=await windowsStatus(this.options.windowsDevSocket??windowsDevSocket,active.controller.signal);
   const prompt=[policy,main?'根据本次消息决定直接答复、澄清或交 Codex 实现。':
    '这是任务链内的只读提问。只能返回 reply_only，绝不委派或修改文件。',
    '若需求涉及肥鱼的小屋（fish.humoiforge.com / humoi-forge-InkFishChan），先只读核对 '+siteDir+
     ' 下的 README.md、InkFishChan.md 和 public/。获授权且需要改网站时用 delegate_codex 与 codexSpec.target=inkfishchan_site。主仓库任务用 main_repo 或省略 target。',
+   '明确授权的 Windows 工作区开发、GPU 验收和 Worker 维护任务用 codexSpec.target=windows_workspace。Windows 状态由桥接器提供，验收规格可写 winws 命令，由获授权的 Codex 会话执行。',
+   'Windows 工作区状态 '+JSON.stringify(status),
    ...(main&&lastDelivery&&lastDelivery.at>(state?.updatedAt??0)?[
     '上次交付回执 '+bridgeText(lastDelivery.text,600),
    ]:[]),JSON.stringify(diagnosticSafe(input))].join('\n\n');
@@ -465,15 +515,17 @@ class Bridge {
   for(const old of entries.slice(20))fs.rmSync(old,{force:true});
  }
 
- private execute(kind:'agy'|'verify',command:string,args:string[],cwd:string,active:Active,timeout:number,input='',limit=4000){
+ private execute(kind:'agy'|'verify'|'winws',command:string,args:string[],cwd:string,active:Active,timeout:number,input='',limit=4000){
   active.controller.signal.throwIfAborted();
   const nodeBin=path.join(this.options.appRoot,'runtime/tools/node/bin');
   const env={...process.env,PATH:[nodeBin,process.env.PATH].filter(Boolean).join(path.delimiter),
    ...(kind==='verify'?{NODE_OPTIONS:'--max-old-space-size=384'}:{})};
-  const title=kind==='verify'?(args[0]==='run'?'npm run build':'node --test · 单并发'):'Antigravity CLI';
+  const title=kind==='verify'?(args[0]==='run'?'npm run build':'node --test · 单并发'):
+   kind==='winws'?'winws job '+args[2]:'Antigravity CLI';
   const started=Date.now();
   this.event(active,{role:'bridge',title:'启动 '+title});
-  return run(this.launch({command,args,cwd,env,kind}),input,timeout,active.controller.signal,limit,event=>this.event(active,event))
+  const invocation={command,args,cwd,env,kind};
+  return run(this.launch(kind==='agy'?isolateAgy(invocation,this.options.codexSocket):invocation),input,timeout,active.controller.signal,limit,event=>this.event(active,event))
    .then(result=>{
     const elapsed=((Date.now()-started)/1000).toFixed(1)+' 秒';
     this.event(active,{role:'bridge',title:title+(result.timedOut?'超时':'已退出'),exitCode:result.code??undefined,
@@ -718,6 +770,9 @@ class Bridge {
   }
   if(triage.decision==='reply_only')return result;
   if(!triage.codexSpec||triage.alreadyImplemented)throw new FishError('DEV_AGY_CODEX_SPEC_INVALID');
+  if(triage.codexSpec.target==='windows_workspace'){
+   return await this.editWindows(request,active,triage.codexSpec,result);
+  }
   if(triage.codexSpec.target==='inkfishchan_site'){
    const siteDir=path.resolve(this.options.siteDir??path.join(cwd,siteFolder));
    const delta=fs.mkdtempSync(path.join(temporaryDir,'deepseekfish-site-diff-'));
@@ -739,6 +794,104 @@ class Bridge {
    if(before.violations.length)throw new FishError('DEV_AGY_UNSAFE_BASELINE');
    return await this.edit(request,active,cwd,before.result,{kind:'main_repo',installed},delta,triage.codexSpec,result);
   }finally{fs.rmSync(delta,{recursive:true,force:true});}
+ }
+
+ private async verifyWindows(active:Active,cwd:string,cli:string,execution:Execution):Promise<Verification>{
+  const evidence:Verification={code:{exit:execution.code,timedOut:execution.timedOut},
+   status:'Windows 工作区',stat:'',diff:'',violations:[],windowsChecks:[]};
+  if(execution.code!==0||execution.timedOut)evidence.violations.push('Codex 未正常完成');
+  const ids=[...new Set(execution.output.match(/^WINWS_VERIFY_JOB_IDS ([0-9a-f, -]+)$/m)?.[1].split(/[, ]+/)??[])];
+  if(!ids.length||ids.length>12||ids.some(id=>!taskIdPattern.test(id))){
+   evidence.violations.push('缺少可核对的 Windows 验收任务 ID');
+   return evidence;
+  }
+  for(const id of ids){
+   const checked=await this.execute('winws','node',[cli,'job',id,'--json'],cwd,active,16_000,'',2*1024*1024+4096);
+   let job;
+   try{job=JSON.parse(checked.output);}
+   catch{/* A malformed or unavailable receipt cannot verify the job. */}
+   const exec=job?.function==='dev.exec'||job?.function==='dev.gpu_run';
+   if(checked.code!==0||checked.timedOut||job?.ok!==true||job.jobId!==id||job.status!=='succeeded'||
+     job.result?.ok!==true||!(Date.parse(job.createdAt)>=active.startedAt)||!Number.isFinite(Date.parse(job.finishedAt))||
+     exec&&job.result.exitCode!==0){
+    evidence.violations.push('Windows 任务验收失败 '+id);
+    continue;
+   }
+   evidence.windowsChecks!.push({jobId:id,function:job.function,createdAt:job.createdAt,finishedAt:job.finishedAt,
+    ...(exec?{exitCode:job.result.exitCode}:{})});
+  }
+  return evidence;
+ }
+
+ private async editWindows(request:AgyTurnRequest,active:Active,spec:CodexSpec,result:AgyTurnResult){
+  const cwd=fs.mkdtempSync(path.join(temporaryDir,'deepseekfish-windows-'));
+  const cli=path.join(this.options.appRoot,'scripts/winws.mjs');
+  const prompt=[
+   '在 Windows 工作区实现以下获授权的规格。本机会话的当前目录是临时暂存目录。用 node '+cli+'（或 winws）访问 Windows 工作区并执行验收。',
+   '只在当前临时目录准备本地文件，使用 winws 读写和同步远端。禁止修改 VPS 主仓库及生产安装，禁止在 VPS 运行主仓库构建、测试或发布。仅在主人明确授权 Worker 更新时使用 winws worker stage/apply/rollback。',
+   '使用 winws --json run 或 winws --json jobs 获取任务 ID。最终说明 Windows 改动和实际验收输出，最后一行写 WINWS_VERIFY_JOB_IDS，空格后接本轮已完成的验收任务 UUID，以逗号分隔。桥接器重新读取这些回执后交 Neon 审阅。',
+   JSON.stringify(diagnosticSafe({spec,brief:request.brief,ownerMessage:request.ownerMessage,
+    supplements:request.supplements,repairReason:request.repairReason})),
+  ].join('\n\n');
+  let codex:NativeBridgeCodex|undefined;
+  result.summary={decision:'delegate_codex',target:'windows_workspace',windowsVerified:false};
+  try{
+   codex=new NativeBridgeCodex({
+    appRoot:this.options.appRoot,socket:this.options.codexSocket,cwd,timeout:this.options.codexTimeout,
+    model:this.options.codexModel,effort:this.options.codexEffort,target:'windows_workspace',
+   },event=>this.event(active,event));
+   active.codex=codex;
+   this.phase(active,'codex','Codex Windows 工作区');
+   result.codexSessionId=await codex.open(active.controller.signal);
+   this.saveVerification(active,result.codexSessionId);
+   let feedback='';
+   for(;;){
+    if(result.codexRetries)this.phase(active,'codex_retry','Codex Windows 工作区返工');
+    const execution=await codex.turn(feedback?prompt+'\n\n返工依据：\n'+feedback:prompt,active.controller.signal);
+    await Promise.all(active.steering.values());
+    active.controller.signal.throwIfAborted();
+    this.phase(active,'verify','核对 Windows 任务回执');
+    const evidence=await this.verifyWindows(active,cwd,cli,execution);
+    this.saveVerification(active,result.codexSessionId,evidence);
+    result.summary.windowsVerified=!evidence.violations.length;
+    const followUps=[...active.steered.values()].map(({request})=>request);
+    result.steered=[...active.steered.entries()].map(([source,{turnId}])=>({source,turnId}));
+    const reviewed=await this.mainAgy('review',[policy,
+     '审阅 Windows 工作区的改动说明和独立核对的任务回执。结合主人后续补充，检查改动范围与验收结果。失败或越界应给返工意见或交回主人。交付以实际 Windows 回执为准。',
+     JSON.stringify(diagnosticSafe({spec,followUps,supplements:request.supplements,codexRetries:result.codexRetries,
+      verification:evidence,codexNotes:execution.output.slice(-4000),codexError:execution.error})),
+    ].join('\n\n'),cwd,active);
+    const review=reviewed.value as Review;
+    result.conversationId=reviewed.conversationId;
+    if(review.verdict==='approve'&&result.summary.windowsVerified){
+     result.outcome='approved';
+     result.summary.verdict='approve';
+     result.replyToFeiyu=bridgeText(redact(review.replyToFeiyu),4000)!;
+     return result;
+    }
+    const limit=this.options.maxRetries;
+    if(review.verdict==='retry_codex'&&(!limit||result.codexRetries<limit)){
+     result.codexRetries++;
+     feedback=JSON.stringify(diagnosticSafe({review:review.retryFeedback,verification:evidence}));
+     continue;
+    }
+    result.outcome='escalated';
+    result.summary.verdict='escalate_to_owner';
+    result.replyToFeiyu=bridgeText(redact([review.replyToFeiyu,...evidence.violations].join('\n')),4000)!;
+    return result;
+   }
+  }catch(error){
+   if(active.controller.signal.aborted)throw active.controller.signal.reason;
+   result.outcome='escalated';
+   result.summary.verdict='escalate_to_owner';
+   result.summary.windowsVerified=false;
+   result.replyToFeiyu='Windows 工作区任务未完成（'+bridgeText(codeOf(error),200)+'）。';
+   this.event(active,{role:'bridge',title:'Windows 工作区任务未完成',text:result.replyToFeiyu});
+   return result;
+  }finally{
+   await codex?.close();
+   fs.rmSync(cwd,{recursive:true,force:true});
+  }
  }
 
  private async edit(request:AgyTurnRequest,active:Active,cwd:string,before:Snapshot,target:EditTarget,delta:string,spec:CodexSpec,result:AgyTurnResult){
@@ -976,6 +1129,7 @@ async function main(){
   stateDir:env.AGY_STATE_DIR??'/home/fishops/DeepSeekFish/runtime/agy-bridge',
   agyBin:env.AGY_BIN??'/home/fishops/.local/bin/agy',
   codexSocket:env.CODEX_NATIVE_SOCKET??path.join(homedir(),'.codex/app-server-control/app-server-control.sock'),
+  windowsDevSocket:env.FISH_WINDOWS_DEV_SOCKET,
   codexModel:env.CODEX_NATIVE_MODEL||undefined,codexEffort:env.CODEX_NATIVE_EFFORT||undefined,
   sourceDir:process.cwd(),
   siteDir:env.AGY_SITE_DIR||undefined,

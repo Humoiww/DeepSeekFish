@@ -36,7 +36,7 @@
 
 - `bilibili_discover` 发现视频并入库。Windows 不可用时，`video_info` 可走匿名公开资料。
 - `bilibili_follow` 的 `action` 接受 `list`、`follow`、`unfollow`。肥鱼新增关注时填写 `uid` 和 `reason`。
-- `video_prepare` 接受 `bvid`、`page?`、`forceReprocess?`。排队后用 `video_prepare_status({jobId})` 核对，观影包同步后会显示就绪。
+- `video_prepare` 接受 `bvid`、`page?`、`forceReprocess?`。按单个分 P 计时，默认与最高上限均为 4 小时，可在 WebUI 调低。观影包同步后会显示就绪，后台备片失败的详细回执会进入肥鱼下一次探索的上下文，也可用 `video_prepare_status({jobId})` 查看。
 - `video_watch_next({bvid,page?,mode?,jumpToSec?})` 仅返回当前一幕或一句，并保存断点。`video_inspect_frame({bvid,page?,frameId,question?})` 查看指定帧的细节。
 
 工作台鉴权和 Tailnet 规则与现有 B 站面板一致。读取入口是 `GET /api/bilibili/videos`、`GET /api/bilibili/video-timeline` 与 `GET /api/bilibili/video-settings`。写入入口是 `POST /api/bilibili/video-follow`、`POST /api/bilibili/video-prepare`、`POST /api/bilibili/video-job` 和 `POST /api/bilibili/video-settings`。

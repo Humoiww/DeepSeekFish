@@ -14,20 +14,23 @@ function setup(){
  const f=fixture({qqTransport:'onebot',privateUsers:['11223344'],groups:['88776655','88776666'],admins:['11223344']}),journal=new MemoryJournal(f.root,f.store);
  seedVoiceExamples(f.root);
  let now=Date.parse('2026-11-22T12:00:00Z'),calls=0,decision='save_curiosity_summary',content='讨论让我想到观察鲸鱼需要耐心。';
+ let repairSources:string[]|undefined;
  const inputs:ChatMessage[][]=[];
  const provider:Model={kind:'offline',async complete(messages,_max,options){
   calls++;inputs.push(messages);
   assertPersonaLayout(f.root,messages);
   assertVoiceHint(options?.tools,'save_curiosity_summary','content',INNER_VOICE_HINT,{type:'string',maxLength:4000});
+  assertVoiceHint(options?.tools,'save_curiosity_summary','version','原样填写 recentCuriosity',{type:'integer'});
   assert.equal(options?.toolChoice,undefined);
-  const args=decision==='save_curiosity_summary'?{title:'观察的耐心',content}:{};
+  const args=decision==='save_curiosity_summary'?{title:'观察的耐心',content,...(repairSources?{sources:calls===1?repairSources:[]}:null)}:{};
   return {text:'',tool_calls:[{id:'decision-'+calls,type:'function',function:{name:decision,arguments:JSON.stringify(args)}}],usage:{input:100,output:30}};
  }};
  const model=new BudgetedModel(provider,f.ledger,f.cfg),options={now:()=>now};
  const worker=new CuriositySummaryWorker(f.root,f.store,f.cfg,model,options);
  const record=(id:string,conversation='88776655',role:'assistant'|'user'='assistant',text='聊聊鲸鱼。',at=now)=>journal.record({id,conversation,role,text,at,actor:role==='assistant'?'DeepSeekFish':'55667788'});
  return {...f,journal,worker,model,options,record,inputs,calls:()=>calls,clock:(value:number)=>{now=value;},advance:(ms:number)=>{now+=ms;},now:()=>now,
-  skip:()=>{decision='skip_curiosity_summary';},content:(value:string)=>{content=value;},async close(){await worker.stop();f.cleanup();}};
+  skip:()=>{decision='skip_curiosity_summary';},content:(value:string)=>{content=value;},sourcesToRepair:(value:string[])=>{repairSources=value;},
+  async close(){await worker.stop();f.cleanup();}};
 }
 const idle=30*60000;
 
@@ -63,6 +66,21 @@ test('startup and downtime archives do not become a catch-up queue; expired segm
    f.record('fresh');f.advance(7*3600000);await restarted.tick();assert.equal(f.calls(),0,'older than the bounded recency window');
    f.record('new-session');f.advance(idle);await restarted.tick();assert.equal(f.calls(),1);
   }finally{await restarted.stop();}
+ }finally{await f.close();}
+});
+
+test('automatic journal summaries tell the model why a source is rejected before a corrected save',async()=>{
+ const f=setup();
+ try{
+  f.sourcesToRepair(Array(9).fill('https://example.com/'));
+  f.record('bot');f.advance(idle);await f.worker.tick();
+  assert.equal(f.calls(),2);
+  const messages=f.inputs[1].filter(message=>message.role==='tool');
+  const receipt=JSON.parse(String(messages.at(-1)?.content));
+  assert.equal(receipt.error,'CURIOSITY_ENTRY_INVALID');
+  assert.equal(receipt.field,'sources');
+  assert.match(receipt.reason,/9 条来源，超过 8 条上限/);
+  assert.equal(readCuriosity(f.store).entries?.length,1);
  }finally{await f.close();}
 });
 

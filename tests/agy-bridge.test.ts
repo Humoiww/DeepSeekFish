@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {test} from 'node:test';
-import {createAgyBridge} from '../src/development/agy-bridge-server.js';
+import {createAgyBridge,isolateAgy} from '../src/development/agy-bridge-server.js';
 import {AgyClient,decodeAgyChanges} from '../src/development/agy-client.js';
 import {parseAgyQuota} from '../src/development/agy-quota.js';
 import {allowedSitePath,type AgyTurnRequest} from '../src/development/agy-bridge-types.js';
@@ -18,6 +18,7 @@ import {files,revision} from '../src/development/workspace.js';
 const tempRoot=os.tmpdir();
 const session='11111111-1111-4111-8111-111111111111';
 const siteSession='33333333-3333-4333-8333-333333333333';
+const windowsJob='44444444-4444-4444-8444-444444444444';
 const expiredThread='22222222-2222-4222-8222-222222222222';
 const quotaText=`Quota:
 Gemini Models          Weekly Limit Remaining     68%   2026-11-30 22:17 UTC
@@ -63,6 +64,7 @@ const agyScript=`
   console.log(JSON.stringify({conversation_id:conversation,response:{
    decision:'delegate_codex',replyToFeiyu:'已收到。',codexSpec:{
     ...(scenario.startsWith('site-')?{target:'inkfishchan_site'}:{}),
+    ...(scenario.startsWith('windows-')?{target:'windows_workspace'}:{}),
     goal:'更新小工具'.repeat(250),scopeFiles:['src/index.ts'],requirements:['返回可读的结果'],invariants:[],
     verificationCommands:['npm run build','npm test'],
    },
@@ -105,6 +107,8 @@ async function fixture(scenario:string,seed?:(stateDir:string,nativeAgy:string,n
   fs.writeFileSync(path.join(source,'src/unrelated.ts'),'local untracked file');
  }
  const website=scenario.startsWith('site-');
+ const windows=scenario.startsWith('windows-');
+ let windowsDir:string|undefined;
  const siteDir=path.join(base,'site'),siteRemote=path.join(base,'site-remote.git');
  const editDir=website?siteDir:source;
  const thread=website?siteSession:session;
@@ -147,7 +151,11 @@ async function fixture(scenario:string,seed?:(stateDir:string,nativeAgy:string,n
    if(method==='initialized')return;
    if(method==='account/read')return reply({account:{type:'chatgpt'}});
    if(method==='thread/start'||method==='thread/resume'){
-    assert.equal(params.cwd,editDir);
+    if(windows){
+     assert.equal(method,'thread/start');
+     assert.match(path.basename(params.cwd),/^deepseekfish-windows-/);
+     windowsDir=params.cwd;
+    }else assert.equal(params.cwd,editDir);
     assert.equal(params.sandbox,'workspace-write');
     assert.equal(params.approvalPolicy,'on-request');
     assert.equal(params.approvalsReviewer,'auto_review');
@@ -162,17 +170,21 @@ async function fixture(scenario:string,seed?:(stateDir:string,nativeAgy:string,n
      assert.equal(params.ephemeral,false);
      log({stage:'native-thread',params});
     }
-    return reply({thread:{id:thread,cwd:editDir},sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:'auto_review'});
+    return reply({thread:{id:thread,cwd:params.cwd},sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:'auto_review'});
    }
    if(method==='turn/start'){
     assert.equal(params.threadId,thread);
-    assert.equal(params.cwd,editDir);
+    assert.equal(params.cwd,windows?windowsDir:editDir);
     const turnId=randomUUID();
     log({stage:'codex',threadId:params.threadId,turnId,stdin:params.input[0].text});
     send('item/autoApprovalReview/completed',{threadId:thread,turnId,review:{status:'approved'}});
     send('item/started',{threadId:thread,turnId,item:{type:'commandExecution',command:'read fixture'}});
     reply({turn:{id:turnId,status:'inProgress'}});
     if(scenario==='cancel')return;
+    if(windows){
+     return send('turn/completed',{threadId:thread,turn:{id:turnId,status:'completed',
+      items:[{type:'agentMessage',phase:'final_answer',text:'Windows 验收完成。\nWINWS_VERIFY_JOB_IDS '+windowsJob}]}});
+    }
     if(website){
      const attempt=(fs.readFileSync(events,'utf8').match(/"stage":"codex"/g)??[]).length;
      const content=scenario==='site-csp'||scenario==='site-retry'&&attempt===1?
@@ -226,10 +238,27 @@ async function fixture(scenario:string,seed?:(stateDir:string,nativeAgy:string,n
  });
  nativeHttp.listen(codexSocket);
  await once(nativeHttp,'listening');
- const server=createAgyBridge({appRoot:installed,sourceDir:source,siteDir,stateDir,agyBin,codexSocket,nativeAgy,nativeCodex,effort:'high',maxRetries,
+ const windowsDevSocket=path.join(base,'windows-dev.sock');
+ const windowsStatus=createServer((req,res)=>{
+  assert.equal(req.method,'GET');
+  assert.equal(req.url,'/v1/status');
+  res.end(JSON.stringify({ok:true,workerOnline:true,activeJobs:['private-job-content']}));
+ });
+ windowsStatus.listen(windowsDevSocket);
+ await once(windowsStatus,'listening');
+ const server=createAgyBridge({appRoot:installed,sourceDir:source,siteDir,stateDir,agyBin,codexSocket,windowsDevSocket,nativeAgy,nativeCodex,effort:'high',maxRetries,
   stageTimeout:600000,codexTimeout},invocation=>{
-  const {kind,command,args,env,cwd}=invocation;
+  const {kind,env,cwd}=invocation;
+  let {command,args}=invocation;
   assert.equal(env.HOME,process.env.HOME);
+  if(kind==='agy'){
+   assert.equal(command,'/usr/bin/bwrap');
+   const separator=args.indexOf('--');
+   assert.ok(separator>0);
+   assert.ok(args.slice(0,separator).includes('--unshare-pid'));
+   assert.deepEqual(args.slice(args.indexOf('/run')-1,args.indexOf('/run')+1),['--tmpfs','/run']);
+   [command,...args]=args.slice(separator+1);
+  }
   if(kind==='agy'&&args[1]!=='/quota'){
    const schema=args[args.indexOf('--json-schema')+1];
    assert.equal(path.dirname(schema),path.join(stateDir,'schemas'));
@@ -237,16 +266,26 @@ async function fixture(scenario:string,seed?:(stateDir:string,nativeAgy:string,n
    const settings=JSON.parse(args[args.indexOf('--settings')+1]);
    assert.equal(settings.agentMode,'plan');
    assert.equal(settings.permissions.deny,undefined);
-   assert.deepEqual(settings.permissions,{ask:[],allow:['command(*)','unsandboxed(*)']});
+   assert.deepEqual(settings.permissions,{ask:[],allow:['command(*)']});
    assert.equal(args[args.indexOf('--print-timeout')+1],'585s');
-   assert.equal(cwd,website&&args.some(arg=>arg.endsWith('review.schema.json'))?siteDir:source);
+   assert.equal(cwd,args.some(arg=>arg.endsWith('review.schema.json'))?windows?windowsDir:website?siteDir:source:source);
+  }
+  if(kind==='winws'){
+   assert.ok(windows);
+   assert.equal(cwd,windowsDir);
+   assert.deepEqual(args,[path.join(installed,'scripts/winws.mjs'),'job',windowsJob,'--json']);
+   log({stage:'winws'});
+   const timestamp=new Date().toISOString();
+   const receipt={ok:true,jobId:windowsJob,function:'dev.exec',status:'succeeded',createdAt:timestamp,finishedAt:timestamp,
+    result:{ok:true,exitCode:scenario==='windows-approve'?0:7}};
+   return {...invocation,command:process.execPath,args:['-e','console.log('+JSON.stringify(JSON.stringify(receipt))+')']};
   }
   if(kind==='verify'){
    assert.equal(cwd,source);
    assert.equal(fs.lstatSync(path.join(cwd,'node_modules')).isSymbolicLink(),false);
    assert.equal(env.NODE_OPTIONS,'--max-old-space-size=384');
    fs.appendFileSync(events,JSON.stringify({stage:'verify',command,args})+'\n');
-   return invocation;
+   return {...invocation,env:{...env,PATH:[path.dirname(process.execPath),env.PATH].filter(Boolean).join(path.delimiter)}};
   }
   return {...invocation,command:process.execPath,args:[command,events,scenario,...args]};
  });
@@ -265,9 +304,71 @@ async function fixture(scenario:string,seed?:(stateDir:string,nativeAgy:string,n
   nativeWs.close();
   nativeHttp.close();
   await once(nativeHttp,'close');
+  windowsStatus.close();
+  await once(windowsStatus,'close');
   fs.rmSync(base,{recursive:true,force:true});
  }};
 }
+
+test('Neon sandbox hides a host socket and permits reads but prevents writes in the turn directory',async()=>{
+ const base=fs.mkdtempSync(path.join(tempRoot,'neon-sandbox-'));
+ const cwd=fs.mkdtempSync(path.join(base,'checkout-'));
+ const socket=path.join(base,'winws.sock');
+ const file=path.join(cwd,'README.md');
+ fs.writeFileSync(file,'readable source');
+ const server=createServer();
+ server.listen(socket);
+ await once(server,'listening');
+ try{
+  const probe=`
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import net from 'node:net';
+    const [socket,file]=process.argv.slice(1);
+    assert.equal(fs.readFileSync(file,'utf8'),'readable source');
+    assert.throws(()=>fs.writeFileSync(file,'change'),{code:'EROFS'});
+    const connection=net.createConnection(socket);
+    await new Promise((resolve,reject)=>{
+      connection.once('connect',()=>reject(new Error('host socket was accessible')));
+      connection.once('error',error=>{assert.equal(error.code,'ENOENT');resolve();});
+    });
+    assert.equal(process.env.FISH_WINDOWS_DEV_SOCKET,'/run/windows-dev-unavailable.sock');
+   `;
+  const invocation=isolateAgy({kind:'agy',command:process.execPath,args:['--input-type=module','-e',probe,socket,file],cwd,
+   env:{...process.env,FISH_WINDOWS_DEV_SOCKET:socket}},path.join(base,'codex.sock'),base);
+  execFileSync(invocation.command,invocation.args,{cwd:invocation.cwd,env:invocation.env,timeout:5000});
+ }finally{
+  server.close();
+  await once(server,'close');
+  fs.rmSync(base,{recursive:true,force:true});
+ }
+});
+
+test('Windows work goes to a separate Codex directory and Neon reviews verified worker receipts',async()=>{
+ for(const scenario of ['windows-approve','windows-check-failure']){
+  const fixtureState=await fixture(scenario);
+  try{
+   const request=fixtureState.request({brief:'请验收 Windows 工作区。'});
+   const result=await fixtureState.client.turn(request,AbortSignal.timeout(12_000));
+   const approved=scenario==='windows-approve';
+   assert.equal(result.outcome,approved?'approved':'escalated');
+   assert.equal(result.summary.target,'windows_workspace');
+   assert.equal(result.summary.windowsVerified,approved);
+   assert.deepEqual(decodeAgyChanges(result,request.taskId),[]);
+   assert.equal(result.summary.patchArchive,undefined);
+   const trace=fixtureState.trace();
+   assert.equal(trace.filter(entry=>entry.stage==='winws').length,1);
+   assert.equal(trace.filter(entry=>entry.stage==='verify').length,0);
+   const triage=trace.find(entry=>entry.stage==='triage')?.args?.[1]??'';
+   assert.match(triage,/Windows 工作区状态 \{"available":true,"workerOnline":true\}/);
+   assert.doesNotMatch(triage,/private-job-content/);
+   assert.ok(trace.find(entry=>entry.stage==='review')?.args?.[1].includes(windowsJob));
+   assert.equal(fs.readFileSync(path.join(fixtureState.source,'src/index.ts'),'utf8'),indexText);
+   assert.throws(()=>decodeAgyChanges({...result,changes:[{name:'src/index.ts',sha256:null,contentBase64:null}]},
+    request.taskId),/DEV_AGY_INVALID_RESPONSE/);
+  }finally{await fixtureState.cleanup();}
+ }
+});
 
 const resumedId=(args:string[])=>args.includes('--conversation')?args[args.indexOf('--conversation')+1]:undefined;
 

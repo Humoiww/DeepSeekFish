@@ -28,7 +28,7 @@ export interface ModelTool {type:'function';function:{name:string;description:st
 export type ModelRoute={provider:ApiProvider;model:string;fallbackFrom?:ApiProvider;visionProvider?:'codex'|'native';visionCached?:boolean;visionFallbackFrom?:'codex'};
 export type ModelReservation={id:string;reservedTokens:number;reservedCny?:number;request?:unknown;route?:ModelRoute};
 export interface CompletionOptions {tools?:ModelTool[];toolChoice?:string;requireTool?:boolean;final?:boolean;maxOutputTokens?:number|null;signal?:AbortSignal;onReservation?:(reservation:ModelReservation)=>void;promptChannel?:import('./prompt-record.js').PromptChannel}
-export interface ModelResult { text: string; usage: Usage; tool_calls?:ToolCall[];finishReason?:string;responseId?:string;billing?:ChargeReceipt;route?:ModelRoute }
+export interface ModelResult { text: string; reasoning?:string; usage: Usage; tool_calls?:ToolCall[];finishReason?:string;responseId?:string;billing?:ChargeReceipt;route?:ModelRoute }
 export interface Model {
   readonly kind: string;
   complete(messages: ChatMessage[], maxTokens: number,options?:CompletionOptions): Promise<ModelResult>;

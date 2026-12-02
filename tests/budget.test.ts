@@ -42,12 +42,18 @@ test('four processes cannot overbook the cash allowance, including off-peak rese
   assert.equal((await Promise.all(results)).reduce((sum,[n])=>sum+Number(n),0),10);assert.equal(f.ledger.costSummary().used,0.001);assert.equal(f.ledger.value('tokens'),200);
  }finally{await Promise.all(workers.map(w=>w.terminate()));f.cleanup();}
 });
-test('errors retain held tokens; usage anomaly locks further calls; settlement is idempotent',()=>{
+test('errors retain held tokens, excess usage settles at actual cost, and affordable calls continue',()=>{
   const f=fixture();try{
     const r=f.ledger.reserve('model','g','u',100,20);f.ledger.settle(r);assert.equal(f.ledger.value('tokens'),120);
     const s=f.ledger.reserve('model','g','v',100,20);f.ledger.settle(s,{input:50,output:10});f.ledger.settle(s,{input:0,output:0});assert.equal(f.ledger.value('tokens'),180);
-    const a=f.ledger.reserve('model','g','z',10,10);f.ledger.settle(a,{input:30,output:2});
-    assert.throws(()=>f.ledger.reserve('model','g','a',1,1),/BUDGET_USAGE_FAULT/);
+    const usage={input:2,output:30,cachedInput:0,uncachedInput:2};
+    const a=f.ledger.reserve('model','g','z',usage.input,10),held=f.ledger.receipt(a)!.amountCny;
+    f.ledger.settle(a,usage);
+    const settled=f.ledger.receipt(a)!;
+    assert.deepEqual(settled.usage,usage);assert.ok(settled.amountCny>held);
+    assert.equal(f.ledger.value('tokens'),212);
+    const next=f.ledger.reserve('model','another-group','a',1,1);
+    assert.equal(f.ledger.receipt(next)?.status,'held');
     assert.equal(dayKey(Date.parse('2026-10-27T15:59:59Z')),'2026-10-27');assert.equal(dayKey(Date.parse('2026-10-27T16:00:00Z')),'2026-10-28');
   }finally{f.cleanup();}
 });

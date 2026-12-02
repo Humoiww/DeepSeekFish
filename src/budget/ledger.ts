@@ -78,8 +78,8 @@ export class Ledger {
   }
   /** Human-only local reset. Reservations/audit and unrelated Codex/model usage stay intact. */
   resetImages(){return this.store.transaction(()=>{
-    if(this.store.db.prepare(`SELECT 1 FROM reservations r WHERE r.state IN ('held','unknown') AND
-      (r.kind='image' OR EXISTS(SELECT 1 FROM image_jobs j WHERE j.codex_id=r.id)) LIMIT 1`).get())throw new FishError('IMAGE_RESET_BUSY_OR_UNCERTAIN');
+    if(this.store.db.prepare(`SELECT 1 FROM reservations r WHERE r.state='held' AND
+      (r.kind='image' OR EXISTS(SELECT 1 FROM image_jobs j WHERE j.codex_id=r.id)) LIMIT 1`).get())throw new FishError('IMAGE_RESET_BUSY');
     const day=dayKey(),images=this.value('image','*',day);
     const paired=this.store.db.prepare('SELECT count(*) AS count,coalesce(sum(spent_ms),0) AS ms FROM image_jobs WHERE day=? AND reset=0').get(day) as {count:number;ms:number};
     this.add('image',-images,'*',day);this.add('codex',-Math.min(this.value('codex','*',day),paired.count),'*',day);this.add('codexMs',-Math.min(this.value('codexMs','*',day),paired.ms),'*',day);
@@ -88,10 +88,10 @@ export class Ledger {
   });}
   /** Reset only the local spending allowance; invoices, usage and pending charges remain. */
   resetCosts(){return this.store.transaction(()=>{
-    const day=dayKey(),before=this.value('costNano'),rows=this.store.db.prepare("SELECT grp,cost_nano,cost_status FROM reservations WHERE day=? AND kind IN ('model','search') AND allowance_reset=0").all(day) as any[];
+    const day=dayKey(),before=this.value('costNano'),rows=this.store.db.prepare("SELECT grp,cost_nano,cost_status FROM reservations WHERE day=? AND kind IN ('model','search') AND allowance_reset=0 AND cost_nano IS NOT NULL").all(day) as any[];
     let pending=0,uncertain=0,cleared=0;
     for(const r of rows){if(r.cost_status==='held')pending+=r.cost_nano;else if(r.cost_status==='unknown')uncertain+=r.cost_nano;else{cleared+=r.cost_nano;for(const scope of ['*','g:'+r.grp])this.add('costNano',-r.cost_nano,scope,day);}}
-    this.store.db.prepare("UPDATE reservations SET allowance_reset=1 WHERE day=? AND kind IN ('model','search') AND cost_status IN ('confirmed','estimated','refunded')").run(day);
+    this.store.db.prepare("UPDATE reservations SET allowance_reset=1 WHERE day=? AND kind IN ('model','search') AND cost_nano IS NOT NULL AND cost_status IN ('confirmed','estimated','refunded')").run(day);
     const result={currency:'CNY',day,clearedCny:toCny(cleared),pendingCny:toCny(pending),uncertainCny:toCny(uncertain),retainedCny:toCny(before-cleared)};
     this.store.audit('local-cost-reset','web',JSON.stringify(result));return result;
   });}
@@ -99,12 +99,10 @@ export class Ledger {
     modelPrice?:PriceSnapshot,maxOutput?:number):string{
     const cfg=this.config(); const id=randomUUID();
     if (![input,output,ms].every(n => Number.isSafeInteger(n) && n >= 0)) throw new FishError('INVALID_RESERVATION');
-    if (kind!=='developmentCodex'&&(kind!=='codex'||imageJob)&&this.store.getMeta('budgetFault')) throw new FishError('BUDGET_USAGE_FAULT');
     if(kind==='search'){input=0;output=0;}
     const total=input+output,priced=kind==='model'||kind==='search',at=modelPrice?.at??Date.now();
     const price=kind==='model'?modelPrice??modelPricing(cfg.model,at,cfg):kind==='search'?networkPricing():undefined;
     const cost=kind==='model'?modelReservation(price as PriceSnapshot,input,output):kind==='search'?cnyUnits(networkPricing().cnyPerRequest):0;
-    if(priced&&this.store.db.prepare("SELECT id FROM reservations WHERE day=? AND kind IN ('model','search') AND cost_nano IS NULL LIMIT 1").get(day))throw new FishError('LEGACY_COST_MIGRATION_REQUIRED');
     const globalRemaining=cnyUnits(cfg.dailyCny)-this.value('costNano','*',day),groupRemaining=cnyUnits(conversationCostLimit(cfg,group))-this.value('costNano','g:'+group,day);
     const scope=globalRemaining<=groupRemaining?'daily':'conversation',remaining=Math.max(0,Math.min(globalRemaining,groupRemaining));
     if (kind === 'model') {
@@ -135,10 +133,7 @@ export class Ledger {
       const r=this.store.db.prepare('SELECT * FROM reservations WHERE id=?').get(id) as unknown as Reservation;
       if (!r || r.state !== 'held') return;
       if (r.kind==='model' && usage && [usage.input,usage.output].every(n=>Number.isSafeInteger(n)&&n>=0)) {
-        if (usage.input>r.input || usage.output>r.output) {
-          this.store.setMeta('budgetFault','Provider usage exceeded conservative reservation; review locally.');
-          this.store.audit('error',r.grp,'USAGE_BOUND_EXCEEDED');
-        }
+        if (usage.input>r.input || usage.output>r.output) this.store.audit('error',r.grp,'USAGE_BOUND_EXCEEDED');
         const diff=usage.input+usage.output-r.input-r.output;
         for (const scope of ['*','g:'+r.grp]) {
           this.add('tokens',diff,scope,r.day);this.add('input',usage.input,scope,r.day);this.add('output',usage.output,scope,r.day);

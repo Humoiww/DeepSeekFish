@@ -309,7 +309,8 @@ async function neon(lease:Lease,job:Job,cwd:string,signal:AbortSignal){
   return;
  }
  if(response.outcome==='escalated'){
-  const note=response.summary.target==='inkfishchan_site'?response.replyToFeiyu:'Neon小猫未批准上线。'+response.replyToFeiyu;
+  const note=response.summary.target==='inkfishchan_site'||response.summary.target==='windows_workspace'?
+   response.replyToFeiyu:'Neon小猫未批准上线。'+response.replyToFeiyu;
   jobs.finish(lease,'blocked','DEV_AGY_ESCALATED',note,finalize);
  }else{
   jobs.finish(lease,'done','',chain?'Neon小猫已答复，结论交回任务链。':response.replyToFeiyu,finalize);

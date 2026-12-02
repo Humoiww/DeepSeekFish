@@ -1,0 +1,11 @@
+#!/bin/sh
+cli=/home/fishops/DeepSeekFish/scripts/winws.mjs
+case "$0" in
+    */scripts/winws) cli=${0%/*}/winws.mjs ;;
+esac
+
+node=/srv/deepseekfish/app/runtime/tools/node/bin/node
+if [ -x "$node" ]; then
+    exec "$node" "$cli" "$@"
+fi
+exec node "$cli" "$@"

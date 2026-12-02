@@ -136,7 +136,7 @@ export function createApp(root:string,mock:boolean,override:Partial<Config>={},d
     codex:{enabled:config.codex,provider:mock?'mock':'official-app-server',unattended:false,localApprovalRequired:true,
       projectLoginPresent:projectLoginPresent(),isolation:mock?'mock only':boundaryStatus(root)},
     features:{autonomous:config.autonomous,search:cfg().search,images:config.images,groupChatSearch:cfg().groupChatSearch,curiosityPublicSearch:cfg().curiosityPublicSearch,curiosityAutoSummary:cfg().curiosityAutoSummary},web:{enabled:cfg().search,requests:ledger.value('search'),budget:'CNY',...networkPricing(cfg().model)},
-    budgets:{cost:ledger.costSummary(),dailyCny:cfg().dailyCny,groupDailyCny:cfg().groupDailyCny,maxOutputTokens:cfg().maxOutputTokens,usage:ledger.snapshot(),fault:store.getMeta('budgetFault')??null},
+    budgets:{cost:ledger.costSummary(),dailyCny:cfg().dailyCny,groupDailyCny:cfg().groupDailyCny,maxOutputTokens:cfg().maxOutputTokens,usage:ledger.snapshot()},
     groups:cfg().groups.map(group=>({group,ordinaryMessages:store.getMeta('qqOrdinary:'+group)?'observed':'unverified; mention-only capability assumed'})),
     groupCount:cfg().groups.length,tasks:tasks.list().map(t=>({id:t.id,group:t.grp,state:t.state,created:t.created,result:t.result})),
     recent:store.db.prepare('SELECT at,kind,grp,detail FROM audit ORDER BY id DESC LIMIT 30').all()});

@@ -211,7 +211,7 @@ for(const phase of ['prepare','publish'] as const)test(`daily ${phase} reminds a
  const finalName=phase==='publish'?'publish_qzone':'draft_daily_post';
  let persona:ChatMessage|undefined;
  f.model.complete=async(_g,_u,m,options)=>{
-  n++;assert.equal(options?.toolChoice,undefined);assert.equal(options?.requireTool,undefined);
+  n++;assert.equal(options?.toolChoice,undefined);assert.equal(options?.requireTool,n===2||n===3?true:undefined);
   if(n===1)persona=structuredClone(m.at(-1));else assert.deepEqual(m.at(-1),persona);
   if(n<=2){
    if(n===2)assert.ok(m.some(message=>message.role==='system'&&String(message.content).includes(finalName)&&String(message.content).includes('纯文字不会保存草稿或发布动态')));
@@ -229,10 +229,40 @@ for(const phase of ['prepare','publish'] as const)test(`daily ${phase} reminds a
  }finally{f.cleanup();}
 });
 
+test('daily publishing retries a text-only first reply with required tool choice and publishes once',async()=>{
+ const f=await setup();f.clock(midnight);seedImage(f);let calls=0;
+ const draft='今天这张图刚刚好。';
+ f.model.complete=async(_g,_u,m,options)=>{
+  calls++;
+  assert.equal(options?.toolChoice,undefined);
+  if(calls===1){
+   assert.equal(options?.requireTool,undefined);
+   return {text:draft,usage:{input:10,output:5}};
+  }
+  assert.equal(calls,2);
+  assert.equal(options?.requireTool,true);
+  assert.ok(options.tools?.some(tool=>tool.function.name==='view_images'));
+  assert.ok(options.tools?.some(tool=>tool.function.name==='generate_image'));
+  assert.equal(m.findLast(message=>message.role==='assistant')?.content,draft);
+  assert.match(String(m.at(-2)?.content),/必须调用工具推进.*直接调用 publish_qzone 并传入 text 与 imageId/);
+  return chosen('publish_qzone',{text:draft,imageId:'generated-'+imageId});
+ };
+ try{
+  assert.equal((await f.daily().run()).state,'published');
+  assert.equal(calls,2);
+  assert.equal(f.counts().uploads,1);
+  assert.equal(f.counts().publishes,1);
+  const folder=f.root+'/runtime/logs/daily-qzone';
+  const decision=fs.readdirSync(folder).find(name=>name.startsWith('decision-'))!;
+  const {trace}=JSON.parse(fs.readFileSync(folder+'/'+decision,'utf8'));
+  assert.deepEqual(trace.filter((event:any)=>event.kind==='model').map((event:any)=>event.request.tool_choice),['auto','required']);
+ }finally{f.cleanup();}
+});
+
 test('daily text-only decision records a failure after three turns without an action',async()=>{
  const f=await setup();let n=0;
  f.model.complete=async(_g,_u,m,options)=>{
-  n++;assert.equal(options?.toolChoice,undefined);assert.equal(options?.requireTool,undefined);
+  n++;assert.equal(options?.toolChoice,undefined);assert.equal(options?.requireTool,n>1?true:undefined);
   assert.equal(m.at(-1)?.role,'system');return {text:'还只是文字。',usage:{input:10,output:5}};
  };
  try{await assert.rejects(f.daily().run(),/DAILY_QZONE_DECISION_INCOMPLETE/);assert.equal(n,3);assert.equal(f.counts().publishes,0);}

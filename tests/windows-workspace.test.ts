@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs';
 import {type Server} from 'node:http';
@@ -7,7 +8,7 @@ import path from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {test} from 'node:test';
 import {BilibiliVideoService} from '../src/bilibili/video-service.js';
-import {BilibiliVideoStore} from '../src/bilibili/video-store.js';
+import {BilibiliVideoStore,watchPack} from '../src/bilibili/video-store.js';
 import {bilibiliVideoTools,isBilibiliVideoTool} from '../src/bilibili/video-tools.js';
 import {prepareDefaults} from '../src/windows-workspace/video-protocol.js';
 import {Bot} from '../src/agent/bot.js';
@@ -47,12 +48,12 @@ function close(server:Server){
  });
 }
 
-async function bridgeFixture(){
+async function bridgeFixture(waits?:{shortWaitMs:number;interactiveVideoWaitMs:number}){
  const dir=fs.mkdtempSync(path.join(tempBase,'fish-win-')),socket=path.join(dir,'bridge.sock');
  let at=1_800_000_000_000;
  const file=path.join(dir,'queue.sqlite');
  const queue=new WorkspaceQueue(file,()=>at);
- const {remote,local}=workspaceBridge(queue,{peer:'127.0.0.1',token,now:()=>at});
+ const {remote,local}=workspaceBridge(queue,{peer:'127.0.0.1',token,now:()=>at,...waits});
  try{
   await Promise.all([once(remote.listen(0,'127.0.0.1'),'listening'),once(local.listen(socket),'listening')]);
  }catch(error){
@@ -295,6 +296,60 @@ test('workspace schemas stay fixed and execution is restricted to the owner and 
  }finally{await worker.stop();await bot.stop();f.cleanup();}
 });
 
+test('QQ model context and activity trace carry Bilibili progress only in the bound owner’s enabled private chat',async()=>{
+ const f=fixture({qqTransport:'onebot',privateUsers:[owner,other],search:false});
+ const data=new BilibiliVideoStore(f.store),bvid='BV1xx411c7mD',title='正在看的测试视频',id=randomUUID();
+ const ownerFile=path.join(f.root,'config/development-owner');
+ fs.mkdirSync(path.dirname(ownerFile),{recursive:true});
+ fs.writeFileSync(ownerFile,owner+'\n');
+ data.addJob(id,owner,'video.prepare',{bvid,page:1},'fish');
+ data.savePack(watchPack({video:{bvid,title},lines:[{startMs:0,endMs:1000,text:'一'},{startMs:1000,endMs:2000,text:'二'}]},bvid,1),
+  'a'.repeat(64),data.job(owner,id)!);
+ data.watchNext(owner,bvid,1,'line');
+ // A separate exploration toggle must not hide progress from QQ.
+ data.save({explorationEnabled:false});
+ const prompts=new Map<string,{bilibili?:unknown;hasHint:boolean}>(),transport=new MockTransport();
+ const provider:Model={kind:'fixture',async complete(messages){
+  const context=JSON.parse(String(messages[1].content));
+  prompts.set(context.currentTurn.messageId,{bilibili:context.bilibili,
+   hasHint:messages.some(m=>m.role==='system'&&String(m.content).includes('video_prepare_status({})'))});
+  return reply('finish','reply',{text:'好。'});
+ }};
+ const tasks=new Tasks(f.root,f.store,f.ledger,f.cfg,new MockTaskRunner());
+ const search=new SearchService(new MockSearchProvider(),f.ledger,f.cfg);
+ const bot=new Bot(f.root,f.cfg,f.store,f.ledger,new BudgetedModel(provider,f.ledger,f.cfg),tasks,search,new MockImageProvider(),transport);
+ const unexpected=async()=>{throw new Error('Status overview must not talk to Windows');};
+ bot.windowsWorkspace={owner:()=>owner,client:{submit:unexpected,status:unexpected}};
+ bot.bilibiliVideos=new BilibiliVideoService(data);
+ const ask=async(id:string,group='private:'+owner,user=owner)=>{
+  await bot.receive(message('你正在看什么？',{id,group,user}));await bot.flush();
+ };
+ try{
+  await ask('owner');
+  await ask('group','g');
+  await ask('other','private:'+other,other);
+  fs.writeFileSync(ownerFile,other+'\n');
+  await ask('different-owner');
+  fs.unlinkSync(ownerFile);
+  await ask('unbound');
+  fs.writeFileSync(ownerFile,owner+'\n');
+  data.save({enabled:false});
+  await ask('disabled');
+  const expectedOverview={watching:[{bvid,page:1,title,status:'watching',progressPercent:50}],preparing:[],failedPreparations:[],finished:[]};
+  assert.deepEqual(prompts.get('owner'),{bilibili:expectedOverview,hasHint:true});
+  for(const id of ['group','other','different-owner','unbound','disabled']){
+   assert.deepEqual(prompts.get(id),{bilibili:undefined,hasHint:false});
+  }
+  const logDir=path.join(f.root,'runtime/logs/qq');
+  const logs=Object.fromEntries(fs.readdirSync(logDir).map(file=>{
+   const log=JSON.parse(fs.readFileSync(path.join(logDir,file),'utf8'));
+   return [log.messageId,log.inputContext.context];
+  }));
+  assert.deepEqual(logs.owner.bilibili,expectedOverview);
+  assert.equal(Object.hasOwn(logs.other,'bilibili'),false);
+ }finally{await bot.stop();f.cleanup();}
+});
+
 test('workspace tool validation rejects escaping and invalid arguments before issuing an RPC',async()=>{
  const signal=new AbortController().signal;
  const client:WorkspaceClient={async submit(){throw new Error('unreachable');},async status(){throw new Error('unreachable');}};
@@ -358,8 +413,9 @@ test('Windows 视频任务的租约心跳、严格认证和重新领取',async()
  }finally{await f.close();}
 });
 
-test('视频发现和精看同轮等到迟到回执，八秒仍未完成则返回原任务',async()=>{
- const f=await bridgeFixture(),signal=new AbortController().signal,bvid='BV1xx411c7mD';
+test('视频发现和精看同轮等到迟到回执，超过交互期限则返回原任务',async()=>{
+ const shortWaitMs=60,interactiveVideoWaitMs=250;
+ const f=await bridgeFixture({shortWaitMs,interactiveVideoWaitMs}),signal=new AbortController().signal,bvid='BV1xx411c7mD';
  const cases=[
   {name:'bilibili.discover',args:{mode:'popular'}},
   {name:'video.inspect_frame',args:{bvid,frameId:'f1'}},
@@ -376,7 +432,7 @@ test('视频发现和精看同轮等到迟到回执，八秒仍未完成则返�
      await pause(10);
     }
     assert.ok(claimed);
-    await pause(3200);
+    await pause(shortWaitMs+30);
     assert.equal((await f.complete(claimed,{ok:true})).status,200);
     return claimed.jobId;
    })()]);
@@ -387,7 +443,7 @@ test('视频发现和精看同轮等到迟到回执，八秒仍未完成则返�
   assert.equal((await f.claim(['bilibili.discover'])).status,204);
   const started=performance.now();
   const receipt=await f.client.videoSubmit(owner,'unfinished','bilibili.discover',{mode:'popular'},signal);
-  assert.ok(performance.now()-started>=7900);
+  assert.ok(performance.now()-started>=interactiveVideoWaitMs-10);
   assert.equal(receipt.status,'queued');
   assert.equal((await f.client.videoStatus(owner,receipt.jobId as string,signal)).status,'queued');
  }finally{await f.close();}

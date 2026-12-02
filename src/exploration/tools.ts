@@ -50,7 +50,9 @@ const outboundText={...string,description:OUTBOUND_VOICE_HINT};
 const readOnlyTiebaTools=new Set(['get_tieba_account','get_tieba_replies','get_tieba_mentions','check_tieba_publication']);
 const extraTools=[
  readCuriosityTool,
- tool('write_curiosity','保存或修订自主探索的兴趣笔记。',{id:string,version:{type:'integer'},title:string,content:innerText,sources:{type:'array',items:string},remove:{type:'boolean'}}),
+ tool('write_curiosity','保存或修订自主探索的兴趣笔记。新建时省略 id 和 version。',{id:string,
+  version:{type:'integer',description:'修订时原样填写 read_curiosity 返回的 entry.version。读到 9 就传 9，保存成功后系统自动生成 10。'},title:string,content:innerText,
+  sources:{type:'array',items:string,description:'完整的公开 HTTP 或 HTTPS 网址。B 站视频请填写完整视频链接。没有来源网址时可省略。'},remove:{type:'boolean'}}),
  tool('read_exploration','查过去的探索经历与真实来源：query检索，runId翻看那次的工具结果和投递回执，offset翻页。',{runId:string,query:string,offset:{type:'integer',minimum:0}}),
  listConversationsTool,
  tool('send_message','主动私聊主人；只发你此刻想说的话。发送不结束探索，也可以一直不发。',{text:outboundText},['text']),

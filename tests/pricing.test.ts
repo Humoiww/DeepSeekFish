@@ -36,11 +36,16 @@ test('legacy cost migration is atomic, exact-ID based and idempotent; no usage r
   const day=dayKey(),at=Date.now();
   for(const [id,kind,state] of [['matched','model','settled'],['missing','model','unknown'],['web','search','settled']])f.store.db.prepare('INSERT INTO reservations(id,day,grp,usr,kind,input,output,ms,state) VALUES (?,?,?,?,?,1000,100,0,?)').run(id,day,'g','u',kind,state);
   f.ledger.add('tokens',1800);f.ledger.add('input',500);f.ledger.add('output',20);
-  assert.throws(()=>f.ledger.reserve('model','g','u',1,1),/LEGACY_COST_MIGRATION_REQUIRED/);
+  const liveModel=f.ledger.reserve('model','g','u',1,1);
+  f.ledger.settle(liveModel,{input:1,output:1,cachedInput:0,uncachedInput:1});
+  const liveSearch=f.ledger.reserve('search','g','u');
+  f.ledger.settleSearch(liveSearch,true);
+  const liveCost=f.ledger.value('costNano');
+  assert.ok(liveCost>0);assert.equal(f.ledger.receipt('missing'),undefined);
   const evidence=[{id:'matched',model:'deepseek-flash',at,usage:{input:500,output:20,cachedInput:400,uncachedInput:100}}];
-  assert.throws(()=>migrateLegacyCosts(f.ledger,[...evidence,{...evidence[0],model:'deepseek-v4-pro'}],f.cfg().model),/COST_MIGRATION_CONFLICT/);assert.equal(f.ledger.value('costNano'),0);
+  assert.throws(()=>migrateLegacyCosts(f.ledger,[...evidence,{...evidence[0],model:'deepseek-v4-pro'}],f.cfg().model),/COST_MIGRATION_CONFLICT/);assert.equal(f.ledger.value('costNano'),liveCost);
   assert.deepEqual(migrateLegacyCosts(f.ledger,evidence,f.cfg().model),{day,migrated:3,confirmed:1,estimated:0,unknown:2});
-  assert.equal(f.ledger.receipt('missing')!.status,'unknown');assert.equal(f.ledger.value('tokens'),1800);assert.equal(f.ledger.value('input'),500);
+  assert.equal(f.ledger.receipt('missing')!.status,'unknown');assert.equal(f.ledger.value('tokens'),1802);assert.equal(f.ledger.value('input'),501);
   const before=f.ledger.costSummary();assert.equal(migrateLegacyCosts(f.ledger,evidence,f.cfg().model).migrated,0);assert.deepEqual(f.ledger.costSummary(),before);f.ledger.add('input',37);assert.equal(f.ledger.costSummary().tokens.cacheUnknownInput,37);
  }finally{f.cleanup();}
 });

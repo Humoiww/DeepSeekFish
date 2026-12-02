@@ -1,0 +1,14 @@
+[Unit]
+Description=DeepSeekFish Windows development submissions
+
+[Socket]
+ListenStream=/run/deepseekfish-windows-dev.sock
+FileDescriptorName=dev
+Service=deepseekfish-windows-workspace.service
+SocketUser=root
+SocketGroup=fishops
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './helpers.js';
-import { DeepSeekModel, BudgetedModel, ModelResponseError } from '../src/agent/model.js';
+import { DeepSeekModel, BudgetedModel, ModelResponseError, OpenCodeGoModel, modelPayload } from '../src/agent/model.js';
 import { deepSeekUsage } from '../src/usage.js';
 import { DeepSeekSearchProvider, SearchService, publicUrl } from '../src/search/provider.js';
 import { normalize } from '../src/qq/adapter.js';
@@ -18,6 +18,31 @@ test('real DeepSeek wire schema and usage settlement through fake HTTP, no paid 
     const model=new BudgetedModel(new DeepSeekModel('fixture-key',f.cfg,http),f.ledger,f.cfg);
     const result=await model.complete('g','u',[{role:'user',content:'hello'}]);assert.equal(result.text,'回答');assert.deepEqual(result.usage,{input:12,output:3,cachedInput:8,uncachedInput:4});assert.equal(f.ledger.value('tokens'),15);
     f.set({dailyCny:0});await assert.rejects(model.call('g','u',[{role:'user',content:'hello'}]),/CNY_BUDGET/);assert.equal(calls,1);
+  }finally{f.cleanup();}
+});
+test('both chat providers expose trimmed reasoning with or without tool calls',async()=>{
+  const f=fixture({model:'hy4',disableThinking:false});
+  try{
+    const call={id:'watch',type:'function',function:{name:'video_watch_next',arguments:'{}'}};
+    const long='想'.repeat(18000);
+    const cases=[
+      {message:{content:null,reasoning_content:'  继续看下一幕。\n',reasoning:'备用字段',tool_calls:[call]},expected:'继续看下一幕。'},
+      {message:{content:'正文',reasoning_content:' \n ',reasoning:'  另一种字段。 '},expected:'另一种字段。'},
+      {message:{content:'',reasoning:long,tool_calls:[call]},expected:long.slice(0,16384)},
+      {message:{content:'',reasoning_content:'\n只有思考。 '},expected:'只有思考。'},
+      {message:{content:'正文',reasoning_content:42,reasoning:'  '},expected:undefined},
+    ];
+    for(const Provider of [DeepSeekModel,OpenCodeGoModel])for(const {message,expected} of cases){
+      const http=(async()=>Response.json({choices:[{message}],usage:{prompt_tokens:12,completion_tokens:3}})) as typeof fetch;
+      const cfg=()=>({...f.cfg(),provider:Provider===OpenCodeGoModel?'opencode_go' as const:'deepseek' as const});
+      const result=await new Provider('fixture-key',cfg,http).complete([{role:'user',content:'继续'}],256);
+      assert.equal(result.reasoning,expected,Provider.name);
+      assert.equal(Object.hasOwn(result,'reasoning'),expected!==undefined);
+      if(Provider===OpenCodeGoModel&&message.tool_calls&&typeof message.reasoning_content==='string'){
+        const input=modelPayload(cfg(),[{role:'assistant',content:'',tool_calls:result.tool_calls}],256);
+        assert.equal((input.messages[0] as any).reasoning_content,message.reasoning_content);
+      }
+    }
   }finally{f.cleanup();}
 });
 test('cache usage accepts documented fields, retains zero, and never invents missing or inconsistent splits',async()=>{

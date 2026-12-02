@@ -22,7 +22,8 @@ JOURNAL = STATE / 'switch.json'
 SERVICES = ('deepseekfish-web.service', 'deepseekfish-qq.service')
 OPTIONAL_SERVICES = (
     ('deepseekfish-tailnet.service', 'deepseekfish-tailnet.socket'),
-    ('deepseekfish-windows-workspace.service', 'deepseekfish-windows-workspace.socket'),
+    ('deepseekfish-windows-workspace.service', 'deepseekfish-windows-workspace.socket',
+     'deepseekfish-windows-workspace-dev.socket'),
     ('deepseekfish-capture.service', 'deepseekfish-capture.socket'),
 )
 QQ_PATH = 'deepseekfish-qq.path'
@@ -45,17 +46,21 @@ def enabled(unit):
     return state in ('enabled', 'enabled-runtime')
 
 
+def loaded(unit):
+    return system('show', '--property=LoadState', '--value', unit, check=False).stdout.strip() == 'loaded'
+
+
 def release_units():
     services = list(SERVICES)
     sockets = []
-    for service, socket in OPTIONAL_SERVICES:
-        if any(system('show', '--property=LoadState', '--value', unit, check=False).stdout.strip() != 'loaded'
-               for unit in (service, socket)):
+    for service, socket, *optional_sockets in OPTIONAL_SERVICES:
+        if not loaded(service) or not loaded(socket):
             continue
+        activators = [socket, *(unit for unit in optional_sockets if loaded(unit))]
         # A static service can use its enabled socket as the installation switch.
-        if any(active(unit) or enabled(unit) for unit in (service, socket)):
+        if any(active(unit) or enabled(unit) for unit in (service, *activators)):
             services.append(service)
-            sockets.append(socket)
+            sockets.extend(activators)
     return services, sockets
 
 

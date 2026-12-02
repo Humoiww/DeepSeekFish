@@ -1,14 +1,15 @@
 import {FishError} from '../types.js';
+import {devFunctions,devPolicies} from './dev-protocol.js';
 import {videoFunctions,videoPolicies} from './video-protocol.js';
-import {expectFields,object,type FunctionPolicy,type JsonObject} from './validation.js';
-export {expectFields,object,type FunctionPolicy,type JsonObject} from './validation.js';
+import {expectFields,object,workspacePath,type FunctionPolicy,type JsonObject} from './validation.js';
+export {expectFields,jobIdPattern,object,workspacePath,type FunctionPolicy,type JsonObject} from './validation.js';
 
 export const workspaceReadLimit=256*1024;
 export const workspaceCompletionLimit=2*1024*1024;
 export const workspacePageSize=7000;
-export const jobIdPattern=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export const ownerPattern=/^[1-9][0-9]{0,19}$/;
-export const functionNames=['demo.echo','workspace.fs',...videoFunctions] as const;
+export const qqFunctions=['demo.echo','workspace.fs',...videoFunctions] as const;
+export const functionNames=[...qqFunctions,...devFunctions] as const;
 export type FunctionName=(typeof functionNames)[number];
 
 const readOps=['info','list','stat'] as const;
@@ -22,16 +23,6 @@ export type WorkspaceArgs=
  | {op:'move';path:string;destination:string};
 export type Page={offset:number;maxChars:number};
 export type WorkspaceSubmission={args:WorkspaceArgs;page?:Page};
-export function workspacePath(value:unknown,allowRoot:boolean):string{
- if(allowRoot&&value==='.')return value;
- if(typeof value!=='string'||!value||value.length>1024||value.split('/').some(part=>
-  !part||part==='.'||part==='..'||part.length>255||/[\\:*?"<>|\u0000-\u001f]|[. ]$/u.test(part)||
-  /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:\.|$)/iu.test(part))){
-  throw new FishError('WINDOWS_WORKSPACE_INVALID_PATH');
- }
- return value;
-}
-
 export function workspaceArgs(input:unknown):WorkspaceArgs{
  if(!object(input))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
  const {op}=input;
@@ -93,6 +84,7 @@ function workspaceResult(args:WorkspaceArgs,result:unknown):JsonObject{
 
 export const functionPolicies:Record<FunctionName,FunctionPolicy>={
  ...videoPolicies,
+ ...devPolicies,
  'demo.echo':{
   args(input){
    const {message}=expectFields(input,['message']);

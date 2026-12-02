@@ -24,7 +24,7 @@ export function allowedSitePath(name:unknown): name is string {
 
 export type AgyStage='triage'|'codex'|'review'|'codex_retry'|'verify';
 export type AgyMode='development'|'chain_discussion';
-export type AgyTarget='main_repo'|'inkfishchan_site';
+export type AgyTarget='main_repo'|'inkfishchan_site'|'windows_workspace';
 export const inkfishchanSiteUrl='https://fish.humoiforge.com/';
 export const maxRecordBytes=256*1024;
 export const bridgeRecordKinds=['agy','codex','patch'] as const;
@@ -70,7 +70,7 @@ export type AgyTurnResult={
  replyToFeiyu:string;conversationId?:string;codexSessionId?:string;codexRetries:number;steered?:{source:string;turnId:string}[];
  summary:{decision:Triage['decision'];verdict?:Review['verdict'];changedFiles?:string[];
   buildPassed?:boolean;testPassed?:boolean;patchArchive?:string;
-  target?:AgyTarget;siteCommit?:string;siteUrl?:string;sitePushed?:boolean};
+  target?:AgyTarget;siteCommit?:string;siteUrl?:string;sitePushed?:boolean;windowsVerified?:boolean};
  changes:AgyChange[];
 };
 
@@ -88,7 +88,7 @@ export const triageSchema=object({
  decision:enumOf('reply_only','need_clarification','delegate_codex'),
  replyToFeiyu:string(4000),
  alreadyImplemented:{type:'boolean'},
- codexSpec:object({target:enumOf('main_repo','inkfishchan_site'),goal:string(2000),scopeFiles:array(40),requirements:array(20,1),
+ codexSpec:object({target:enumOf('main_repo','inkfishchan_site','windows_workspace'),goal:string(2000),scopeFiles:array(40),requirements:array(20,1),
   invariants:array(15),verificationCommands:array(6,1)},
  ['goal','scopeFiles','requirements','invariants','verificationCommands']),
 },['decision','replyToFeiyu']);

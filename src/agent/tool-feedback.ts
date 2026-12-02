@@ -7,6 +7,21 @@ import {imageRefSuggestions} from '../qq/image-ref.js';
 // Only explicitly public fields cross into a model request. ProviderError can
 // also carry raw response bodies and private diagnostics; never copy it whole.
 const publicFields=['stage','operation','field','requestId','resultId','section','availableSections','entryId','currentVersion','submittedVersion','elapsedMs','limitMs','timeoutMs','nativeImageCompletions','httpStatus','providerCode','providerMessage','httpAttempts','responseReceived','cleanupState','action','reason','retcode','nativeCode','submissionStatus','requestSent','deliveryStatus','postId','protocolIssues','invalidId','hint','blockedReason'] as const;
+const curiosityTools=new Set(['read_curiosity','write_curiosity','save_curiosity_summary','skip_curiosity_summary']);
+export const isCuriosityTool=(name:string)=>curiosityTools.has(name);
+const curiosityFailureReasons:Record<string,string>={
+  TOOL_NOT_ALLOWED:'当前回合或会话没有开放此好奇心日志工具。请以当前提供的工具为准。',
+  DUPLICATE_TOOL_CALL:'本轮已处理过相同的工具调用 ID。如果仍需操作，请发起新的调用。',
+  NURSERY_TOKEN_DISCLOSURE:'参数中含有托儿所访问令牌，不能写入或用于搜索公开日志。请移除令牌后重试。',
+  EXPLORATION_NOT_FOUND:'这次探索已无法找到，当前工具调用已停止。',
+  EXPLORATION_CANCELLED:'这次探索已取消或运行许可已过期，日志操作已停止。',
+  EXPLORATION_OWNER_NOT_ALLOWED:'当前探索对应的主人会话已失去授权，日志操作已停止。',
+  CURIOSITY_SUMMARY_ALREADY_FINISHED:'本轮已决定保存或跳过整理，每轮只处理一次。',
+  CURIOSITY_SUMMARY_LEASE_LOST:'自动整理任务的运行许可已过期或已转交，本轮没有保存。',
+  CURIOSITY_SUMMARY_NEW_SPEECH:'会话中出现了更新的发言，本轮整理依据的内容已过时，系统会等会话再次安静后重新检查。',
+  CURIOSITY_SUMMARY_DECISION_STALLED:'自动整理已用完本轮调用次数，仍未成功保存或跳过。请按最近的工具回执修正参数。',
+  INTERNAL_ERROR:'日志服务处理时发生内部错误。请稍后再试；持续失败时请维护者查看运行日志。',
+};
 const DEFAULT_ERROR_HINTS: Record<string,string>={
   DEV_SOURCE_INVALID:'messageNumber 超出本轮可选范围，请对照 developmentMessages 中的 messageNumber 传参。',
   DEV_BRIEF_REQUIRED:'请填写 brief，用简明文字说明要转交 Neon小猫 的具体需求或问题。',
@@ -62,6 +77,11 @@ export function toolFailure(e:unknown,stage:string){
   const name=e instanceof Error?e.name:undefined;
   if(!out.reason&&(name==='TimeoutError'||name==='AbortError'))out.reason=name==='TimeoutError'?'timeout':'aborted';
   if(!out.reason&&e instanceof TypeError&&e.message==='fetch failed')out.reason='network_request_failed';
+  if(isCuriosityTool(stage)){
+    if(out.reason==='timeout')out.reason='好奇心日志操作超过等待时限，请稍后重试。';
+    if(out.reason==='aborted')out.reason='好奇心日志操作已中断，本次调用已停止。';
+    if(!out.reason&&Object.hasOwn(curiosityFailureReasons,out.error))out.reason=curiosityFailureReasons[out.error];
+  }
   const native=err?.cause?.code??err?.code;
   if(typeof native==='string'&&/^(?:E[A-Z0-9]+|UND_ERR_[A-Z_]+)$/.test(native))out.nativeCode=native;
   return withToolErrorHints(out) as Record<string,any>&{error:string;stage:string};
@@ -98,7 +118,7 @@ export function sendFailure(e:unknown,stage:string,phase:DispatchPhase){
   const info=toolFailure(e,stage);
   if(info.submissionStatus&&info.deliveryStatus)return info;
   const rejected=info.error==='ONEBOT_ACTION_FAILED'||/^QZONE_PUBLISH_REJECTED_/.test(info.error);
-  const before=info.requestSent===false||phase==='before'||['ONEBOT_NOT_CONNECTED','ONEBOT_BUSY','ONEBOT_CONNECT_FAILED','QQ_FILE_TOO_LARGE','ONEBOT_INVALID_TARGET','ONEBOT_GROUP_NOT_ALLOWED','QQ_GROUP_NOT_ALLOWED','QQ_DELIVERY_PAUSED','QQ_MEDIA_TOO_LARGE','QQ_MEDIA_NOT_AVAILABLE'].includes(info.error);
+  const before=info.requestSent===false||phase==='before'||['ONEBOT_NOT_CONNECTED','ONEBOT_BUSY','ONEBOT_CONNECT_FAILED','DAILY_NEWS_CONNECT_FAILED','QQ_FILE_TOO_LARGE','ONEBOT_INVALID_TARGET','ONEBOT_GROUP_NOT_ALLOWED','QQ_GROUP_NOT_ALLOWED','QQ_DELIVERY_PAUSED','QQ_MEDIA_TOO_LARGE','QQ_MEDIA_NOT_AVAILABLE'].includes(info.error);
   const submitted=info.requestSent===true||phase==='submitted'||['ONEBOT_SEND_UNCONFIRMED','ONEBOT_ACTION_TIMEOUT','ONEBOT_DISCONNECTED'].includes(info.error);
   const submissionStatus=before?'not_submitted':rejected?'rejected':submitted?'submitted_unconfirmed':'unknown';
   return {...info,submissionStatus,requestSent:before?false:rejected||submitted?true:null,deliveryStatus:before||rejected?'failed':'unconfirmed',retryScheduled:false};

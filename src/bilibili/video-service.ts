@@ -14,7 +14,7 @@ const pending=(job:JsonObject)=>['queued','leased','unknown'].includes(String(jo
 const fields=(result:unknown):JsonObject=>object(result)?{...result,...(object(result.data)?result.data:{})}:{};
 const bounded=(value:unknown,limit:number)=>typeof value==='string'?value.slice(0,limit):'';
 const stageText:Record<string,string>={
- queued:'已排队',leased:'Windows 正在处理',download:'下载视频',asr:'转写台词',align:'对齐台词',frames:'抽帧与去重',
+ queued:'已排队',leased:'Windows 正在处理',metadata:'查询视频资料',download:'下载视频',asr:'转写台词',align:'对齐台词',frames:'抽帧与去重',
  vision:'识别画面',pack:'整理观影包',syncing:'正在同步文字观影包',unknown:'等待原任务的真实回执',failed:'未完成',ready:'已就绪',
  downloading:'下载视频',transcribing:'转写台词',extracting_frames:'抽帧与去重',saving:'整理观影包',
 };
@@ -120,7 +120,7 @@ export class BilibiliVideoService{
   const stageLabel=stageText[job.stage??'']??stageText[job.status]??'Windows 已接收任务';
   const waitInBackground=job.functionName==='video.prepare'&&['queued','leased','syncing'].includes(job.status);
   const message=waitInBackground?
-   `备片正在后台处理（当前阶段：${stageLabel}，完整备片通常约需 30～90 秒）。请先回复主人或去做别的事，本轮不必反复轮询。稍后下一轮再用原 jobId 核对，或用 video_watch_next 尝试观看。`:
+   `备片正在后台处理（当前阶段：${stageLabel}，短视频通常约需 30～90 秒，长视频耗时视时长和处理进度而定）。请先回复主人或去做别的事，本轮不必反复轮询。稍后下一轮再用原 jobId 核对，或用 video_watch_next 尝试观看。`:
    job.errorMessage??(unknown?'执行结果未知。稍后用原 jobId 核对，勿重跑。':stageLabel+'。可用 video_prepare_status 查看原回执。');
   return {ok:false,isError:false,pending:true,status:job.status,deliveryStatus:unknown?'unknown':job.status==='queued'?'queued':'leased',
    bvid:job.bvid||undefined,page:job.page,jobId:job.ref,stage:job.stage??job.status,progress:job.progress,
@@ -175,7 +175,8 @@ export class BilibiliVideoService{
   }
   const failure=this.unpackResult(receipt.result);
   if(failure){
-   this.data.updateJob(job.jobId,'failed',progress?.stage||'failed',progress,failure.error,failure.message);
+   const metadataFailure=['BILIBILI_VIDEO_NOT_FOUND','BILIBILI_VIDEO_API_ERROR'].includes(failure.error);
+   this.data.updateJob(job.jobId,'failed',metadataFailure?'metadata':progress?.stage||'failed',progress,failure.error,failure.message);
    return {...failure,jobId:job.ref};
   }
   if(job.functionName==='video.prepare'){
@@ -319,7 +320,11 @@ export class BilibiliVideoService{
    }
    if(name==='video_prepare_status'){
     const {jobId,bvid}=expectFields(input,['jobId','bvid']);
-    return await this.status(owner,jobId,signal,bvid);
+    if((jobId===undefined||jobId==='')&&(bvid===undefined||bvid==='')){
+     return {ok:true,isError:false,...this.data.watchOverview(owner),
+      message:'本地观影与备片总览。watching 中的 ready 表示已备片、未开看。查看单次备片的最新回执可传 jobId。'};
+    }
+    return await this.status(owner,jobId,signal,bvid===''?undefined:bvid);
    }
    if(name==='video_prepare'){
     const target=videoTarget(input,['forceReprocess']);
