@@ -14,7 +14,7 @@ WorkingDirectory=/srv/deepseekfish/app
 Environment=HOME=/srv/deepseekfish
 Environment=TZ=Asia/Hong_Kong
 Environment=PATH=/srv/deepseekfish/app/runtime/tools/node/bin:/usr/bin:/bin
-Environment=NODE_OPTIONS=--max-old-space-size=192
+Environment="NODE_OPTIONS=--max-old-space-size=192 --network-family-autoselection-attempt-timeout=1500"
 # QQ chat may speak automatically; it cannot authorize ordinary Codex execution.
 Environment=FISH_CODEX_IMAGE_ONLY=1
 UnsetEnvironment=OPENAI_API_KEY SSH_AUTH_SOCK SSH_AGENT_PID CODEX_HOME
