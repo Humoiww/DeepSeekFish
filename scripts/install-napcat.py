@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pinned community Shell launcher, private QQ state, no Docker/firewall changes."""
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -18,6 +19,11 @@ versions = json.loads((source / 'deploy/napcat-versions.json').read_text())
 machine = platform.machine()
 if machine not in versions['qqUrls']:
     raise SystemExit('Supported architectures: aarch64 and x86_64.')
+restart_dir = Path('/etc/needrestart/conf.d')
+restart_dir.mkdir(parents=True, exist_ok=True)
+restart_rule = restart_dir / '90-deepseekfish-napcat.conf'
+restart_rule.write_text(r'$nrconf{override_rc}{qr(^deepseekfish-napcat\.service$)} = 0;' + '\n')
+os.chown(restart_rule, 0, 0); restart_rule.chmod(0o644)
 packages = ['xvfb', 'xauth', 'g++', 'libgssapi-krb5-2', 'libgtk-3-0t64', 'libasound2t64', 'libnss3', 'libgbm1']
 missing = [p for p in packages if subprocess.run(['dpkg-query', '-W', '-f=${db:Status-Status}', p], capture_output=True, text=True).stdout.strip() != 'installed']
 if missing:
@@ -52,6 +58,9 @@ if not (vendor / 'qq/opt/QQ/qq').is_file():
 zip_path = download('NapCat.Shell-' + versions['napcatVersion'] + '.zip', versions['napcatUrl'])
 napcat = vendor / 'napcat'
 if not (napcat / 'napcat.mjs').is_file():
+    with zip_path.open('rb') as archive:
+        if hashlib.file_digest(archive, 'sha256').hexdigest() != versions['napcatSha256']:
+            raise SystemExit('NapCat Shell archive does not match the pinned SHA-256.')
     napcat.mkdir(exist_ok=True)
     with zipfile.ZipFile(zip_path) as z:
         for m in z.infolist():

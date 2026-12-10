@@ -1,6 +1,7 @@
 {
-  "napcatVersion": "v4.18.41",
-  "napcatUrl": "https://github.com/NapNeko/NapCatQQ/releases/download/v4.18.41/NapCat.Shell.zip",
+  "napcatVersion": "v4.18.42",
+  "napcatUrl": "https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.zip",
+  "napcatSha256": "02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d",
   "launcherCommit": "557b5ea2de8867ae8d72f5054ab0cdd96c0aa9c7",
   "launcherUrl": "https://raw.githubusercontent.com/NapNeko/napcat-linux-launcher/557b5ea2de8867ae8d72f5054ab0cdd96c0aa9c7/launcher.cpp",
   "qqVersion": "3.2.34-53644",

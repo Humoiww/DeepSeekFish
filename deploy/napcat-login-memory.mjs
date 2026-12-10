@@ -2,6 +2,44 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+const qrRefreshMessage='二维码已过期，正在自动刷新';
+const qrLifetimeMs=90_000, qrRefreshIntervalMs=15_000;
+
+export function createQRCodeRecovery(now=Date.now){
+  let api,requestPicture,isLoggedIn,pictureAt,lastRequestAt=-Infinity,pending=false;
+  function attach(value,request,loggedIn){
+    api=value;requestPicture=request;isLoggedIn=loggedIn;
+    pictureAt=undefined;lastRequestAt=-Infinity;pending=false;
+  }
+  function pictureReceived(){
+    pictureAt=now();pending=false;
+  }
+  function invalidate(){
+    api.setQQLoginQrcodeURL('');
+    api.setQQLoginError(qrRefreshMessage);
+    pictureAt=undefined;pending=true;
+  }
+  function refreshIfStale(){
+    if(!api||isLoggedIn()||api.getQQLoginPhase()!=='waiting_qrcode')return false;
+    const at=now();
+    if(api.getQQLoginQrcodeURL()&&(pictureAt===undefined||at-pictureAt>=qrLifetimeMs))invalidate();
+    if(pending&&at-lastRequestAt>=qrRefreshIntervalMs){
+      lastRequestAt=at;
+      // Only the native picture callback confirms success. Keep polling when the kernel is busy.
+      try{requestPicture();}catch{/* Retry on a later poll. */}
+    }
+    return pending;
+  }
+  function loginFailed(message,expired=false){
+    if(!api||isLoggedIn())return;
+    api.setQQLoginPhase('waiting_qrcode');
+    if(expired){invalidate();refreshIfStale();}
+    else if(message&&!pending)api.setQQLoginError(message);
+  }
+  return {attach,pictureReceived,loginFailed,refreshIfStale};
+}
+export const fishQRCode=createQRCodeRecovery();
+
 export function createLoginMemory(root,env=process.env){
   const file=path.join(root,'login-secrets.json');
   const preferences=new Map();
