@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { characterImagePrompt,CHARACTER_REFERENCE,BUNDLED_CHARACTER_REFERENCE } from '../character.js';
+import { codexImageGuidance,CHARACTER_REFERENCE,BUNDLED_CHARACTER_REFERENCE } from '../character.js';
 import { safePath } from '../paths.js';
 import { FishError } from '../types.js';
 import { taskDirectory } from '../codex/platform.js';
@@ -25,7 +25,7 @@ export function prepareCharacterPortrait(root:string,cwd:string,prompt:string,ch
   const target=safePath(cwd,'character-reference.png');
   fs.copyFileSync(source,target,fs.constants.COPYFILE_EXCL);
   const sha256=createHash('sha256').update(fs.readFileSync(target)).digest('hex');
-  return {prompt:[characterImagePrompt(root),
+  return {prompt:[codexImageGuidance(root),
     '附带的 character-reference.png 是身份参考。必须在内置生图工具的 referenced_image_paths 中使用它，不能把参考图直接当作新作品返回。只生成一张图片。',
     '用户要求：'+prompt].join('\n'),
     reference:{path:target,sha256}};
