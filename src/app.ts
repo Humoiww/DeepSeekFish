@@ -32,8 +32,13 @@ import { QQImageLibrary } from './qq/image-library.js';
 import { QzonePublisher } from './qq/qzone-publish.js';
 import { Affect } from './affect.js';
 import { ExternalPeople } from './memory/external-people.js';
+import { ExternalPeopleProfileWorker } from './memory/external-people-worker.js';
+import { SelfExperienceWorker } from './memory/self-experience-worker.js';
+import { TiebaAccountClient } from './tieba/client.js';
 import {CorpusExtractWorker} from './memory/corpus-extract.js';
 import {CuriositySummaryWorker} from './memory/curiosity-summary.js';
+import {VideoMemoryWorker} from './memory/video-digest.js';
+import {KnowledgeOrganizeWorker} from './memory/knowledge-organize.js';
 import {createVisionInspector,runCodexVision} from './image/codex-vision.js';
 import {AppServerQuotaReader,CodexQuotaMonitor} from './codex/quota.js';
 import {codeOf} from './types.js';
@@ -43,6 +48,9 @@ import {OpenCodeCatalog} from './provider/opencode.js';
 import {WindowsWorkspaceClient} from './windows-workspace/client.js';
 import {BilibiliVideoService} from './bilibili/video-service.js';
 import {BilibiliVideoStore} from './bilibili/video-store.js';
+import {SingingService} from './singing/service.js';
+import {AskGptService} from './ask-gpt/service.js';
+import {privateQQNumbers} from './agent/prompt-numbers.js';
 
 export function createApp(root:string,mock:boolean,override:Partial<Config>={},demo=false){
   prepare(root);loadSecrets(root);
@@ -90,13 +98,25 @@ export function createApp(root:string,mock:boolean,override:Partial<Config>={},d
     client:new WindowsWorkspaceClient(windowsSocket),owner:()=>explorationState.settings().owner,
   }:undefined;
   const bilibiliVideos=windowsWorkspace?new BilibiliVideoService(new BilibiliVideoStore(store),windowsWorkspace.client):undefined;
+  const singing=windowsWorkspace&&transport instanceof OneBotTransport?new SingingService(root,store,windowsWorkspace.client,transport,{
+    allowAutoSend:(owner,conversation)=>{
+      const live=cfg();
+      return live.enabled&&owner===windowsWorkspace.owner()&&conversationAllowed(live,conversation);
+    },
+    privateAccounts:()=>privateQQNumbers(cfg()),
+  }):undefined;
   bot=new Bot(root,cfg,store,ledger,model,tasks,search,mock?new MockImageProvider():new CodexImageProvider(),transport,
     people,imageClient,qzone,
     media,forwards,receivedAttachments,affect,{memory:externalPeople,owner:()=>explorationState.settings().owner});
   bot.windowsWorkspace=windowsWorkspace;
   bot.bilibiliVideos=bilibiliVideos;
+  bot.singing=singing;
+  const askGpt=new AskGptService(root,store,cfg);
+  bot.askGpt=askGpt;
   store.db.exec('CREATE TABLE IF NOT EXISTS qq_image_requests(conversation TEXT,message_id TEXT,state TEXT,image_id TEXT,error TEXT,PRIMARY KEY(conversation,message_id))');
-  const exploration=new ExplorationWorker(explorationState,model,{root,cfg,ledger,search,transport,tasks,media:media??new QQMedia(root,store),library:new QQImageLibrary(root,store),images:imageClient,people,qzone,forwards,externalPeople,windowsWorkspace,bilibiliVideos,
+  const selfExperienceWorker=new SelfExperienceWorker(root,store,cfg,model,{owner:()=>explorationState.settings().owner});
+  const exploration=new ExplorationWorker(explorationState,model,{root,cfg,ledger,search,transport,tasks,media:media??new QQMedia(root,store),library:new QQImageLibrary(root,store),images:imageClient,people,qzone,forwards,externalPeople,windowsWorkspace,bilibiliVideos,singing,askGpt,
+    ...(!mock&&!demo?{selfExperienceWorker}:{}),
     ...(transport instanceof OneBotTransport?{publisher:async()=>new QzonePublisher(transport as OneBotTransport,(await transport.identity()).userId)}:{})},Date.now,affect);
   const activityChains=transport instanceof OneBotTransport?new ActivityChains(root,store,model,(owner,followUp)=>{
     try{return fs.readFileSync(safePath(root,'config/development-owner'),'utf8').trim()===owner&&
@@ -110,6 +130,16 @@ export function createApp(root:string,mock:boolean,override:Partial<Config>={},d
   bot.activityChains=activityChains;
   const curiositySummary=new CuriositySummaryWorker(root,store,cfg,model);
   const corpusExtract=new CorpusExtractWorker(root,store,cfg,model);
+  const videoMemory=new VideoMemoryWorker(root,store,cfg,model);
+  const knowledgeOrganize=new KnowledgeOrganizeWorker(root,store,cfg,model,{owner:()=>explorationState.settings().owner});
+  const externalPeopleProfiles=new ExternalPeopleProfileWorker(root,store,cfg,model,externalPeople,{
+    owner:()=>explorationState.settings().owner,queue:mock||demo?undefined:new TiebaAccountClient(),
+    ownsReceipt:(owner,id)=>{
+      if(id.startsWith('qq:'))return id.startsWith('qq:private:'+owner+':');
+      const run=/^(?:explore|chain):([^:]+):/.exec(id)?.[1];
+      return !run||!!store.db.prepare('SELECT 1 FROM exploration_runs WHERE id=? AND owner=?').get(run,owner);
+    },
+  });
   const tokenPath=safePath(root,'runtime/data/admin-token');
   if(!fs.existsSync(tokenPath))writePrivate(root,'runtime/data/admin-token',randomBytes(32).toString('hex'));
   const token=fs.readFileSync(tokenPath,'utf8').trim();
@@ -140,6 +170,6 @@ export function createApp(root:string,mock:boolean,override:Partial<Config>={},d
     groups:cfg().groups.map(group=>({group,ordinaryMessages:store.getMeta('qqOrdinary:'+group)?'observed':'unverified; mention-only capability assumed'})),
     groupCount:cfg().groups.length,tasks:tasks.list().map(t=>({id:t.id,group:t.grp,state:t.state,created:t.created,result:t.result})),
     recent:store.db.prepare('SELECT at,kind,grp,detail FROM audit ORDER BY id DESC LIMIT 30').all()});
-  return {root,store,ledger,model,tasks,bot,transport,token,cfg,set,status,mock,exploration,explorationState,activityChains,curiositySummary,corpusExtract,search};
+  return {root,store,ledger,model,tasks,bot,transport,token,cfg,set,status,mock,exploration,explorationState,activityChains,curiositySummary,corpusExtract,videoMemory,knowledgeOrganize,externalPeopleProfiles,selfExperienceWorker,singing,askGpt,search};
 }
 export type App=ReturnType<typeof createApp>;

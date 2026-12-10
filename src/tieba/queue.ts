@@ -74,7 +74,9 @@ function outcome(action:string,value:any,error?:unknown){
  const r=publication?(value?.publicationWork?.result??value):action==='moderator'?value:undefined;
  if(r){
   const receipt=r.receipt??{},state=r.mode==='preview'?'preview':r.publicVerified?'public':r.visibility==='removed_by_system'?'removed':r.error==='TIEBA_PUBLICATION_CHALLENGE'?'challenge':r.submitted===true||r.deliveryStatus==='accepted'?'accepted':r.submitted===null||r.deliveryStatus==='unconfirmed'?'unknown':r.error||r.deliveryStatus==='failed'?'failed':'done';
+  const confirmedReply=publication&&r.published===true&&r.deliveryStatus==='confirmed'&&replyAction(r.action)&&r.confirmedReply;
   return {outcome:state,requestId:r.requestId??value?.publicationWork?.requestId,id:r.id,url:r.url,submitted:r.submitted,published:r.published,publicVerified:r.publicVerified,visibility:r.visibility,error:r.error,
+   ...(confirmedReply?{action:r.action,deliveryStatus:r.deliveryStatus,confirmedReply,forum:r.forum}:{}),
    receipt:{transport:receipt.transport,httpStatus:receipt.httpStatus,errorCode:receipt.errorCode,errorMessage:receipt.errorMessage,accepted:receipt.accepted,httpAttempts:receipt.httpAttempts,requestCounterSource:receipt.requestCounterSource,notSubmitted:receipt.notSubmitted,guardReason:receipt.guardReason,step:receipt.step,pageNotice:receipt.pageNotice,submission:receipt.submission},
    ...(action==='moderator'?{applicationStatus:r.applicationStatus}:{}),...(r.resolvedTarget?{resolvedTarget:r.resolvedTarget}:{}),...(r.mode==='preview'?{notice:'预演记录，没有真实发布。'}:{}),evidence:receipt.evidence,
    verifiedAt:r.verifiedAt,checks:r.checks};

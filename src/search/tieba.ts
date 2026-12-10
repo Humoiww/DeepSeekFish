@@ -4,6 +4,7 @@ import type { PublicPoster } from './public-web.js';
 import { FishError, codeOf } from '../types.js';
 import { publicUrl } from './provider.js';
 import {BIG_FISH_FORUM,bigFishPostingSections,forumSections} from '../tieba/sections.js';
+import {cleanTiebaEmoticons,tiebaEmoticon} from '../tieba/replies.js';
 
 const api='https://tiebac.baidu.com',web='https://tieba.baidu.com';
 type Target={kind:'forum'|'thread'|'comments';page:number;forum?:string;tid?:string;pid?:string;postId?:string};
@@ -60,13 +61,14 @@ function content(parts:any,label:string){
   const images:{url:string;label:string;kind:string}[]=[],links:{url:string;label:string}[]=[],texts:string[]=[];
   for(const part of array(parts)){
     const type=Number(part?.type),text=str(part?.text);
-    if(type===3){
+    if(type===2){texts.push(tiebaEmoticon(part.c));}
+    else if(type===3){
       const url=safeUrl(part.origin_src||part.big_cdn_src||part.cdn_src||part.src);
       if(url)images.push({url,label,kind:'post_image'});
       texts.push('[配图]');
     }else if(type===5){texts.push('[视频，未读取视频内容]');}
     else{
-      texts.push(text);
+      texts.push(type===1?text:cleanTiebaEmoticons(text));
       if(type===1){const url=safeUrl(part.link||part.url||text);if(url)links.push({url,label:text.slice(0,120)});}
     }
   }

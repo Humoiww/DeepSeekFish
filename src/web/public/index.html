@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-appearance="glass">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="light"><title>DeepSeekFish · 本地助手</title><link rel="icon" href="/fish.svg" type="image/svg+xml"><script src="/appearance.js"></script><link rel="stylesheet" href="/web.css?v=bilibili-video-1"><script type="module" src="/web.js?asset=portrait-motion"></script><script src="/web.js?v=neon" defer></script><script src="/neon.js?v=conversation" defer></script><script src="/corpus.js?v=1" defer></script><script src="/media.js?v=1" defer></script><script src="/activity.js?v=neon" defer></script><script src="/exploration.js?v=tieba-patrol-1" defer></script><script src="/tieba.js?v=tieba-issues-2" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="light"><title>DeepSeekFish · 本地助手</title><link rel="icon" href="/fish.svg" type="image/svg+xml"><script src="/appearance.js"></script><link rel="stylesheet" href="/web.css?v=people-2"><script type="module" src="/web.js?asset=portrait-motion"></script><script src="/web.js?v=neon" defer></script><script src="/neon.js?v=conversation" defer></script><script src="/corpus.js?v=1" defer></script><script src="/ask-gpt.js" defer></script><script src="/people.js?v=2" defer></script><script src="/media.js?v=1" defer></script><script src="/activity.js?v=neon" defer></script><script src="/exploration.js?v=tieba-patrol-1" defer></script><script src="/tieba.js?v=tieba-issues-2" defer></script></head>
 <body>
 <script src="/bilibili.js?v=7" defer></script>
 <div class="app-shell">
@@ -17,7 +17,9 @@
         <div class="sidebar-feature"><button id="qq-button" class="sidebar-action"><span>◉</span> QQ 对话 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 QQ 对话" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="tieba-button" class="sidebar-action"><span>☷</span> 贴吧账号 <small id="tieba-attention" hidden>待处理</small><span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 贴吧账号" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="bilibili-button" type="button" class="sidebar-action"><span aria-hidden="true">▷</span> B 站账号 <span class="arrow" aria-hidden="true">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 B 站账号" title="拖动排序，也可使用方向键">⠿</button></div>
+        <div class="sidebar-feature"><button id="ask-gpt-button" type="button" class="sidebar-action" aria-haspopup="dialog"><span aria-hidden="true">⌕</span> Ask GPT · 技术笔记 <span class="arrow" aria-hidden="true">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 Ask GPT · 技术笔记" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="corpus-button" class="sidebar-action"><span>✦</span> 语料库 <small id="corpus-pending" hidden>待审 0</small><span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 语料库" title="拖动排序，也可使用方向键">⠿</button></div>
+        <div class="sidebar-feature"><button id="people-button" type="button" class="sidebar-action" aria-haspopup="dialog" aria-controls="people-dialog"><span aria-hidden="true">♙</span> 熟人侧写 <span class="arrow" aria-hidden="true">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 熟人侧写" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="media-button" class="sidebar-action"><span>▣</span> 图库与表情包 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 图库与表情包" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="exploration-button" class="sidebar-action"><span>♧</span> 自主探索 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 自主探索" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="activity-button" class="sidebar-action"><span>≡</span> 活动记录 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 活动记录" title="拖动排序，也可使用方向键">⠿</button></div>
@@ -117,7 +119,7 @@
   <p class="dialog-description">人格按下列顺序组合，保存后各渠道在下一轮读取。</p>
   <p id="persona-loading" role="status" hidden>正在加载人格与提示词…</p>
   <p id="persona-error" class="form-error" role="alert"></p><button id="persona-retry" type="button" class="quiet-button" hidden>重新加载</button>
-  <div class="persona-tabs"><button id="persona-edit-tab" type="button" aria-pressed="true" aria-controls="persona-editor">分块编辑人格</button><button id="persona-view-tab" type="button" aria-pressed="false" aria-controls="persona-viewer">查看完整提示词</button><button id="persona-codex-tab" type="button" aria-pressed="false" aria-controls="persona-codex">Codex 提示词</button></div>
+  <div class="persona-tabs"><button id="persona-edit-tab" type="button" aria-pressed="true" aria-controls="persona-editor">分块编辑人格</button><button id="persona-view-tab" type="button" aria-pressed="false" aria-controls="persona-viewer">查看完整提示词</button><button id="persona-codex-tab" type="button" aria-pressed="false" aria-controls="persona-codex">Codex 提示词</button><button id="persona-knowledge-tab" type="button" aria-pressed="false" aria-controls="persona-knowledge">知识库与阈值</button><button id="persona-experience-tab" type="button" aria-pressed="false" aria-controls="persona-experience">经历小本本</button></div>
   <section id="persona-editor"><div id="persona-blocks"></div><button id="persona-add" class="quiet-button" type="button">＋ 添加一块</button>
     <details class="persona-appearance"><summary>外观描述</summary><label>外观文字<textarea id="persona-appearance" rows="5" maxlength="4000"></textarea><small>只修改文字，设定图仍使用已有图片。</small></label></details>
     <details class="persona-appearance"><summary>发言与内心独白示例</summary><label>口吻示例<textarea id="persona-voice-examples" rows="5" maxlength="4000"></textarea><small>可填 2～4 条肥鱼平常说的短句或内心独白。留空则不注入，保存后各渠道在下一轮生效。</small></label></details>
@@ -136,9 +138,101 @@
     <label>Codex 生图身份参考提示词<textarea id="persona-codex-image" rows="5" maxlength="4000"></textarea></label>
     <button id="persona-codex-reset-image" class="quiet-button" type="button">恢复默认生图提示词</button>
   </section>
+  <section id="persona-knowledge" aria-labelledby="persona-knowledge-tab" hidden>
+    <dl class="knowledge-stats">
+      <div><dt>Token 用量</dt><dd id="knowledge-usage">—</dd></div>
+      <div><dt>整理提醒阈值</dt><dd id="knowledge-threshold-value">—</dd></div>
+      <div><dt>条目数</dt><dd id="knowledge-count">—</dd></div>
+      <div><dt>版本</dt><dd id="knowledge-version">—</dd></div>
+    </dl>
+    <p id="knowledge-reminder" class="dialog-description" aria-live="polite"></p>
+    <div class="knowledge-fields">
+      <label>知识库上限（tokens）<input id="knowledge-limit" name="limit" form="knowledge-settings-form" type="number" min="1000" max="20000" step="1" required></label>
+      <label>整理提醒阈值（0 为关闭）<input id="knowledge-threshold" name="remindThreshold" form="knowledge-settings-form" type="number" min="0" max="20000" step="1" required></label>
+    </div>
+    <div class="persona-tabs">
+      <button id="knowledge-settings-save" type="submit" form="knowledge-settings-form">保存知识库设置</button>
+      <button id="knowledge-refresh" type="button">刷新知识库</button>
+    </div>
+    <p id="knowledge-feedback" role="status"></p><p id="knowledge-error" class="form-error" role="alert"></p>
+    <label>知识库全文<textarea id="knowledge-content" readonly rows="12"></textarea></label>
+    <button id="knowledge-copy" class="quiet-button" type="button">复制知识库</button>
+  </section>
+  <section id="persona-experience" aria-labelledby="persona-experience-tab" hidden>
+    <p id="experience-message" class="dialog-description" role="status" aria-live="polite"></p>
+    <section class="experience-block">
+      <h3>生平时间锚</h3>
+      <div class="experience-columns">
+        <label>公开版<textarea id="experience-anchor-public" form="experience-controls" rows="3" readonly></textarea></label>
+        <label>主人私聊版<textarea id="experience-anchor-all" form="experience-controls" rows="3" readonly></textarea></label>
+      </div>
+      <p id="experience-worker" class="dialog-description"></p>
+      <div class="experience-actions">
+        <button type="button" id="experience-refresh">刷新</button>
+        <button type="button" id="experience-extract">立即整理</button>
+        <button type="button" id="experience-backfill">历史冷启动回填</button>
+      </div>
+    </section>
+    <section class="experience-block">
+      <h3>整理与召回设置</h3>
+      <div class="experience-switches">
+        <label><input form="experience-controls" type="checkbox" data-experience-setting="enabled">启用小本本</label>
+        <label><input form="experience-controls" type="checkbox" data-experience-setting="autoExtract">后台自动整理</label>
+        <label><input form="experience-controls" type="checkbox" data-experience-setting="includeLifeAnchor">提示附生平时间锚</label>
+        <label><input form="experience-controls" type="checkbox" data-experience-setting="recallTieba">贴吧探索召回</label>
+        <label><input form="experience-controls" type="checkbox" data-experience-setting="recallQQPrivate">主人私聊召回</label>
+        <label><input form="experience-controls" type="checkbox" data-experience-setting="recallQQGroup">授权群聊召回</label>
+      </div>
+      <div class="experience-columns">
+        <label>每日整理次数<input form="experience-controls" type="number" data-experience-setting="dailyLimit" min="1" max="20" step="1" required></label>
+        <label>每次最多召回条数<input form="experience-controls" type="number" data-experience-setting="maxRecall" min="1" max="5" step="1" required></label>
+      </div>
+      <button type="button" id="experience-settings-save">保存设置</button>
+    </section>
+    <section class="experience-block">
+      <h3>调试话题召回</h3>
+      <div class="experience-columns">
+        <label>话题<input form="experience-controls" id="experience-topic" maxlength="1000" placeholder="输入想聊的话题"></label>
+        <label>模拟渠道<select form="experience-controls" id="experience-channel"><option value="tieba">贴吧探索</option><option value="qq_private">主人 QQ 私聊</option><option value="qq_group">授权 QQ 群聊</option></select></label>
+      </div>
+      <button type="button" id="experience-debug">查看召回</button>
+      <ul id="experience-matches" class="experience-list" aria-label="命中条目"></ul>
+      <label>完整参考文本<textarea form="experience-controls" id="experience-hint" readonly rows="4"></textarea></label>
+    </section>
+    <section class="experience-block">
+      <h3>经历条目</h3>
+      <div class="experience-columns">
+        <label>关键词<input form="experience-controls" id="experience-query" type="search" maxlength="200"></label>
+        <label>分类<select form="experience-controls" id="experience-filter-category"><option value="">全部</option></select></label>
+        <label>可见性<select form="experience-controls" id="experience-filter-visibility"><option value="">全部</option><option value="public">公开</option><option value="private">私有</option></select></label>
+      </div>
+      <div class="experience-actions">
+        <button type="button" id="experience-search">筛选</button><button type="button" id="experience-new">新增经历</button>
+        <button type="button" id="experience-prev" disabled>上一页</button><button type="button" id="experience-next" disabled>下一页</button>
+      </div>
+      <ul id="experience-items" class="experience-list" aria-label="经历列表"></ul>
+      <div id="experience-editor" hidden>
+        <h4 id="experience-editor-title">新增经历</h4>
+        <label>标题<input form="experience-controls" id="experience-title" maxlength="60"></label>
+        <label>经过<textarea form="experience-controls" id="experience-story" rows="4" maxlength="180"></textarea></label>
+        <div class="experience-columns">
+          <label>日期<input form="experience-controls" id="experience-date" type="date"></label>
+          <label>分类<select form="experience-controls" id="experience-category"></select></label>
+          <label>可见性<select form="experience-controls" id="experience-visibility"><option value="private">私有</option><option value="public">公开</option></select></label>
+        </div>
+        <label>标签（顿号或逗号分隔）<input form="experience-controls" id="experience-tags" maxlength="190"></label>
+        <label>来源引用（每行一条）<textarea form="experience-controls" id="experience-sources" rows="2" maxlength="2105"></textarea></label>
+        <div class="experience-actions">
+          <button type="button" id="experience-save" class="primary-button">保存经历</button>
+          <button type="button" id="experience-delete" hidden>删除经历</button>
+          <button type="button" id="experience-cancel">收起编辑</button>
+        </div>
+      </div>
+    </section>
+  </section>
   <p id="persona-saved" role="status"></p>
   <div class="dialog-footer"><button type="button" class="quiet-button" data-close="persona-dialog">关闭</button><button id="persona-save" type="submit" class="primary-button">保存人格</button></div>
-</form></dialog>
+</form><form id="knowledge-settings-form"></form><form id="experience-controls"></form></dialog>
 <dialog id="settings-dialog" aria-labelledby="settings-heading">
   <div class="dialog-heading"><h2 id="settings-heading">连接与设置</h2><button type="button" class="icon-button" data-close="settings-dialog" aria-label="关闭设置">×</button></div>
   <div class="persona-tabs" id="settings-tabs" role="tablist" aria-label="设置分类">
@@ -285,6 +379,116 @@
  </section>
  <section data-corpus-pane="likes" id="corpus-likes-pane" role="tabpanel" hidden><div class="corpus-toolbar"><label>平台<select id="corpus-like-platform"><option value="">全部平台</option><option value="qq">QQ</option><option value="tieba">贴吧</option><option value="web">网页</option></select></label><input id="corpus-like-query" type="search" placeholder="检索满意回复" aria-label="检索满意回复"><button id="corpus-likes-refresh" type="button" class="quiet-button">刷新</button><button id="corpus-likes-clear" type="button" class="quiet-button">撤回该平台全部点赞</button></div><p class="hint">私聊只参考原私聊，群聊只参考原群；贴吧与探索共用贴吧参考。只借用表达，不照抄或冒认经历。</p><div id="corpus-likes-list"></div><footer class="corpus-pagination"><button id="corpus-likes-prev" type="button" class="quiet-button">上一页</button><span id="corpus-likes-page"></span><button id="corpus-likes-next" type="button" class="quiet-button">下一页</button></footer></section>
  <section data-corpus-pane="settings" id="corpus-settings-pane" role="tabpanel" hidden><p class="hint">设置保存后立即生效。默认自动试用并立即可用，自动提取开启、每日最多 6 批，共享现有模型预算。主人可随时暂停卡片或关闭来源；普通检索与教梗、反馈识别都在本地完成。</p><div class="corpus-settings"><label class="corpus-toggle"><input type="checkbox" id="corpus-setting-enabled" data-corpus-setting="enabled">启用语料库</label><label class="corpus-toggle"><input type="checkbox" id="corpus-setting-autoExtract" data-corpus-setting="autoExtract">自动提取（默认开启，使用共享模型预算）</label><label class="corpus-toggle"><input type="checkbox" id="corpus-setting-extractQQ" data-corpus-setting="extractQQ">QQ 私聊与群归档提梗（私聊默认留在原会话）</label><label class="corpus-toggle"><input type="checkbox" id="corpus-setting-extractPublic" data-corpus-setting="extractPublic">公域提梗（贴吧 / 推特 / B站 / 网页）</label><label>每日自动提取上限<input type="number" id="corpus-setting-extractMaxPerDay" data-corpus-setting="extractMaxPerDay" min="1" max="50" step="1"></label><label class="corpus-toggle"><input type="checkbox" id="corpus-setting-allowActiveUse" data-corpus-setting="allowActiveUse">允许主动用梗与表达（关闭后仅参考释义）</label><label class="corpus-toggle"><input type="checkbox" id="corpus-setting-allowTieba" data-corpus-setting="allowTieba">允许贴吧回帖与自主探索使用全局 / 贴吧语料</label><label class="corpus-toggle"><input type="checkbox" id="corpus-setting-replyLearningEnabled" data-corpus-setting="replyLearningEnabled">参考同作用域的满意回复</label><label>新学习卡片的处理方式<select id="corpus-setting-reviewMode" data-corpus-setting="reviewMode"><option value="manual">手动待审：批准后才生效</option><option value="auto">自动通过试用：立即可用，可暂停或删除</option></select></label><label>同一表达冷却（分钟）<input type="number" id="corpus-setting-memeCooldownMinutes" data-corpus-setting="memeCooldownMinutes" min="0" max="10080" step="1"></label><label>每段上下文最多提供几个梗<input type="number" id="corpus-setting-maxMemeUsesPerContext" data-corpus-setting="maxMemeUsesPerContext" min="1" max="10" step="1"></label><label>每轮参考总字数<input type="number" id="corpus-setting-maxHintChars" data-corpus-setting="maxHintChars" min="160" max="1200" step="1"></label></div></section>
+</dialog>
+<dialog id="people-dialog" aria-labelledby="people-heading">
+  <header class="dialog-heading">
+    <h2 id="people-heading">熟人侧写</h2><button type="button" class="icon-button" data-close="people-dialog" aria-label="关闭熟人侧写">×</button>
+  </header>
+  <p class="hint">贴吧与 X 的公开互动记录。侧写只供参考，不授予任何权限。</p>
+  <form id="people-search" class="people-controls">
+    <label>平台<select id="people-platform"><option value="">全部</option><option value="tieba">贴吧</option><option value="twitter">X</option></select></label>
+    <label>状态<select id="people-status"><option value="all">全部</option><option value="profiled">有侧写</option><option value="interaction">有互动</option><option value="passing">仅路过</option></select></label>
+    <label>查找熟人<input id="people-query" type="search" maxlength="100" placeholder="昵称、曾用名、UID 或 @用户名"></label>
+    <button type="submit" class="quiet-button">搜索</button>
+  </form>
+  <form id="people-settings" class="people-controls people-settings">
+    <label>每日自动整理上限<input id="people-daily-limit" type="number" min="0" max="50" step="1" required></label>
+    <button type="submit" class="quiet-button" disabled>保存上限</button>
+    <span id="people-runs" class="hint" role="status"></span>
+  </form>
+  <p id="people-message" class="hint" role="status" aria-live="polite"></p>
+  <div class="people-layout" id="people-layout">
+    <div id="people-directory">
+      <ul id="people-list" aria-label="熟人列表"></ul>
+      <div class="people-controls people-pagination">
+        <button type="button" class="quiet-button" id="people-prev" disabled>上一页</button>
+        <span id="people-page" class="hint"></span>
+        <button type="button" class="quiet-button" id="people-next" disabled>下一页</button>
+      </div>
+    </div>
+    <section id="people-detail" aria-labelledby="people-name" hidden>
+      <button type="button" class="quiet-button people-back" id="people-back">返回列表</button>
+      <h3 id="people-name"></h3>
+      <dl id="people-facts"></dl>
+      <form id="people-editor">
+        <label>印象<textarea name="impression" rows="3" maxlength="280"></textarea></label>
+        <label>关系标签<input name="relationship" maxlength="32" placeholder="例如 偶尔聊过"></label>
+        <label>关系说明<textarea name="relationshipNote" rows="2" maxlength="200"></textarea></label>
+        <label>最近话题<input name="recentTopic" maxlength="160"></label>
+        <label class="people-lock"><input type="checkbox" name="manualLocked"> 仅允许人工编辑这份侧写</label>
+        <div class="people-controls">
+          <button type="submit" class="primary-button">保存侧写</button>
+          <button type="button" id="people-organize" class="quiet-button">立即整理侧写</button>
+          <button type="button" id="people-clear" class="quiet-button">清空侧写</button>
+        </div>
+      </form>
+      <h4>近期互动</h4>
+      <ol id="people-timeline"></ol>
+    </section>
+  </div>
+</dialog>
+<dialog id="ask-gpt-dialog" aria-labelledby="ask-gpt-heading">
+  <header class="dialog-heading"><h2 id="ask-gpt-heading">Ask GPT · 技术笔记</h2><button type="button" class="icon-button" data-close="ask-gpt-dialog" aria-label="关闭 Ask GPT">×</button></header>
+  <p id="ask-gpt-status" class="hint" role="status"></p>
+  <nav class="ask-gpt-tabs" role="tablist" aria-label="Ask GPT 工作台">
+    <button type="button" id="ask-gpt-notes-tab" role="tab" aria-controls="ask-gpt-notes-panel" aria-selected="true" class="quiet-button">技术笔记小本本</button>
+    <button type="button" id="ask-gpt-settings-tab" role="tab" aria-controls="ask-gpt-settings-panel" aria-selected="false" tabindex="-1" class="quiet-button">模型与参数设置</button>
+  </nav>
+  <section id="ask-gpt-notes-panel" role="tabpanel" aria-labelledby="ask-gpt-notes-tab">
+    <form id="ask-gpt-search" class="ask-gpt-actions">
+      <label>搜索技术笔记<input type="search" id="ask-gpt-query" maxlength="160" placeholder="关键词或 T 短号"></label>
+      <button type="submit" class="quiet-button">搜索</button>
+      <button type="button" id="ask-gpt-new" class="primary-button">新增笔记</button>
+    </form>
+    <div class="ask-gpt-note-layout">
+      <div><div id="ask-gpt-note-list"></div><div class="ask-gpt-actions">
+        <button type="button" id="ask-gpt-prev" class="quiet-button" disabled>上一页</button>
+        <button type="button" id="ask-gpt-next" class="quiet-button" disabled>下一页</button>
+      </div></div>
+      <form id="ask-gpt-editor" hidden>
+        <h3 id="ask-gpt-editor-title">新增笔记</h3>
+        <label>主题<input name="topic" required maxlength="160"></label>
+        <label>摘要<textarea name="summary" rows="2" required maxlength="800"></textarea></label>
+        <label>全文<textarea name="details" rows="8" required maxlength="4000"></textarea></label>
+        <label>源码路径（每行一个）<textarea name="files" rows="3" placeholder="src/…"></textarea></label>
+        <div class="ask-gpt-actions"><button type="submit" class="primary-button">保存笔记</button><button type="button" id="ask-gpt-delete" class="quiet-button" hidden>删除笔记</button></div>
+      </form>
+    </div>
+  </section>
+  <section id="ask-gpt-settings-panel" role="tabpanel" aria-labelledby="ask-gpt-settings-tab" hidden>
+    <form id="ask-gpt-settings">
+      <div class="ask-gpt-grid">
+        <label>模型目录<select id="ask-gpt-model-list"><option value="">原生默认模型</option><option value="@custom">自定义模型</option></select></label>
+        <label id="ask-gpt-model-custom" hidden>自定义模型 ID<input name="model" maxlength="80" placeholder="输入模型 ID"></label>
+        <label>推理力度<select name="effort"><option value="">原生默认</option><option value="minimal">极低</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option></select></label>
+      </div>
+      <div class="ask-gpt-actions"><button type="button" id="ask-gpt-model-refresh" class="quiet-button">刷新模型列表</button><span id="ask-gpt-model-source" class="hint" role="status"></span></div>
+      <fieldset class="ask-gpt-grid ask-gpt-switches"><legend>渠道与保存</legend>
+        <label><input type="checkbox" name="enabled"> 启用工具</label>
+        <label><input type="checkbox" name="allowPrivate"> QQ 授权私聊</label>
+        <label><input type="checkbox" name="allowGroup"> QQ 授权群聊</label>
+        <label><input type="checkbox" name="allowExploration"> 自主探索 / 贴吧</label>
+        <label><input type="checkbox" name="allowWeb"> 网页助手</label>
+        <label><input type="checkbox" name="autoSaveNote"> 查证后自动存笔记</label>
+        <label><input type="checkbox" name="cacheEnabled"> 缓存查证结果</label>
+      </fieldset>
+      <div class="ask-gpt-grid">
+        <label>单回合次数<input type="number" name="maxCallsPerTurn" min="1" max="5" required></label>
+        <label>每日查证次数<input type="number" name="dailyLimit" min="1" max="500" required></label>
+        <label>超时（秒）<input type="number" name="timeoutSec" min="15" max="180" required></label>
+        <label>答复字数上限<input type="number" name="maxAnswerChars" min="400" max="4000" required></label>
+      </div>
+      <label>额外答疑引导<textarea name="customGuidance" rows="3" maxlength="600" placeholder="例如优先指出结论的代码出处"></textarea></label>
+      <div class="ask-gpt-actions"><button type="submit" class="primary-button">保存设置</button><button type="button" id="ask-gpt-cache-clear" class="quiet-button">清空查证缓存</button></div>
+    </form>
+    <form id="ask-gpt-test">
+      <h3>测试源码查证</h3>
+      <label>技术问题<textarea name="question" rows="3" maxlength="2400" required placeholder="例如观影笔记什么时候会生成？"></textarea></label>
+      <button type="submit" class="quiet-button">提交测试</button>
+      <div id="ask-gpt-test-result" class="ask-gpt-test-result" aria-live="polite"></div>
+    </form>
+  </section>
+  <p id="ask-gpt-notice" class="form-error" role="status"></p>
 </dialog>
 <dialog id="activity-dialog" class="activity-dialog" aria-labelledby="activity-title">
   <header class="activity-heading"><div><h2 id="activity-title">肥鱼的活动记录</h2><p>对话、调用与结果 · 香港时间</p></div><button id="activity-interrupt" class="quiet-button activity-stop" type="button" disabled>急停</button><button id="activity-refresh" class="quiet-button" type="button">刷新</button><button id="activity-close" class="icon-button" type="button" aria-label="关闭活动记录">×</button></header>
@@ -500,4 +704,5 @@
     </form>
   </div>
 </dialog>
+<script src="/experiences.js" defer></script>
 </body></html>

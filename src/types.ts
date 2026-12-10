@@ -42,6 +42,8 @@ export interface Transport {
   send(message: Message, text: string): Promise<{messageId:string}|void>;
   file(message: Message, path: string): Promise<void>;
   image?(message:Message,original:Buffer):Promise<{messageId?:string}>;
+  canSendRecord?():Promise<boolean>;
+  voice?(message:Message,original:Buffer,name?:string):Promise<{messageId?:string}>;
   attachment?(message:Message,original:Buffer,name:string):Promise<{messageId?:string}>;
   imageReceipt?(message:Message,fingerprint:string,since:number):Promise<string|undefined>;
   meme?(message:Message,original:Buffer):Promise<{messageId?:string}|void>;

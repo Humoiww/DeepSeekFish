@@ -1,0 +1,26 @@
+[Unit]
+Description=DeepSeekFish read-only Ask GPT broker
+Requires=deepseekfish-ask-gpt.socket
+After=deepseekfish-ask-gpt.socket
+
+[Service]
+User=fishops
+Group=deepseekfish
+WorkingDirectory=/srv/deepseekfish/app
+CacheDirectory=deepseekfish-ask-gpt
+CacheDirectoryMode=0700
+Environment=ASK_GPT_MIRROR=/var/cache/deepseekfish-ask-gpt/mirror
+Environment=PATH=/srv/deepseekfish/app/runtime/tools/node/bin:/usr/bin:/bin
+Environment=NODE_OPTIONS=--max-old-space-size=192
+UnsetEnvironment=OPENAI_API_KEY SSH_AUTH_SOCK SSH_AGENT_PID
+ExecStart=/srv/deepseekfish/app/runtime/tools/node/bin/node /srv/deepseekfish/app/dist/src/ask-gpt/broker.js
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=no
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/home/fishops/.codex/auth.json
+MemoryMax=384M
+TasksMax=48

@@ -12,6 +12,7 @@ import {verifyGeneratedImage} from '../image/generated.js';
 import { imageMime } from '../memory/people.js';
 import { forwardHandle } from './forward.js';
 import {MAX_IMAGE_BYTES} from '../image/limits.js';
+import {maxSongAudioBytes} from '../windows-workspace/sing-protocol.js';
 import {fileName} from './file-library.js';
 import {attachmentHandle,inlineAttachment,MAX_INLINE_ATTACHMENT_BYTES,nativeAttachmentUrl,type AttachmentSource} from './attachment-handle.js';
 import type {QQAttachment} from '../types.js';
@@ -67,11 +68,12 @@ export function onebotCredential(root:string):string{
   if(typeof token!=='string'||!token||token.length>512||/[\r\n\0]/.test(token))throw new FishError('ONEBOT_TOKEN_MISSING');
   return token;
 }
-type Action='get_login_info'|'get_group_list'|'get_status'|'send_group_msg'|'send_private_msg'|'get_stranger_info'|'get_cookies'|'get_image'|'get_forward_msg'|'get_group_msg_history'|'get_friend_msg_history'|'get_msg'|'get_file'|'get_private_file_url'|'get_group_file_url';
-type Pending={resolve:(value:any)=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout;action:Action;started:number;conversation:string};
+type Action='get_login_info'|'get_group_list'|'get_status'|'send_group_msg'|'send_private_msg'|'get_stranger_info'|'get_cookies'|'get_image'|'get_forward_msg'|'get_group_msg_history'|'get_friend_msg_history'|'get_msg'|'get_file'|'get_private_file_url'|'get_group_file_url'|'can_send_record';
+type Pending={resolve:(value:any)=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout;action:Action;started:number;conversation:string;audio?:boolean};
 const IMAGE_SEND_TIMEOUT_MS=240000;
 const IMAGE_RESPONSE_TIMEOUT_MS=255000;
 const MAX_INLINE_WIRE=4*Math.ceil(MAX_INLINE_ATTACHMENT_BYTES/3)+65536;
+const attachmentLimit=(name:string)=>/\.mp3$/i.test(name)?Math.max(MAX_IMAGE_BYTES,maxSongAudioBytes):MAX_IMAGE_BYTES;
 /** Keep provider details out of chat; only fixed diagnostic fields reach the audit. */
 export class OneBotActionError extends FishError {
   constructor(public diagnostic:{action:Action;status:string;retcode:number|null;reason:'native_timeout'|'action_rejected';elapsedMs:number}){super(diagnostic.reason==='native_timeout'?'ONEBOT_SEND_UNCONFIRMED':'ONEBOT_ACTION_FAILED');}
@@ -132,11 +134,14 @@ export class OneBotTransport implements Transport {
           }else{
             // NapCat can reject its API wait after QQ has accepted the upload.
             // Never log the raw response: other actions can contain credentials.
+            const detail=String(event.message??'')+' '+String(event.wording??'');
+            const timedOut=/Timeout: NTEvent[^\n]*NodeIKernelMsgService\/sendMsg/i.test(detail)||pending.audio&&/\b(?:timed?\s*out|timeout)\b|超时/i.test(detail);
             const diagnostic={action:pending.action,status:['failed','async','ok'].includes(event.status)?event.status:'unknown',retcode:Number.isSafeInteger(event.retcode)?event.retcode:null,
-              reason:(/Timeout: NTEvent[^\n]*NodeIKernelMsgService\/sendMsg/i.test(String(event.message??'')+' '+String(event.wording??''))?'native_timeout':'action_rejected') as 'native_timeout'|'action_rejected',elapsedMs};
+              reason:(timedOut?'native_timeout':'action_rejected') as 'native_timeout'|'action_rejected',elapsedMs};
             this.store.audit('qq-action',pending.conversation,JSON.stringify(diagnostic));
             const asyncSend=(pending.action==='send_private_msg'||pending.action==='send_group_msg')&&(event.status==='async'||event.retcode===1);
-            const ambiguous=(pending.action==='send_private_msg'||pending.action==='send_group_msg')&&(asyncSend||event.status!=='failed'&&!Number.isSafeInteger(event.retcode));
+            const ambiguous=(pending.action==='send_private_msg'||pending.action==='send_group_msg')&&(asyncSend||event.status!=='failed'&&!Number.isSafeInteger(event.retcode)||
+              pending.audio&&(event.status!=='failed'||diagnostic.retcode===null||diagnostic.retcode===0||!!id(event.data?.message_id,true)));
             pending.reject(ambiguous?new ProviderError('ONEBOT_SEND_UNCONFIRMED',{...diagnostic,stage:'read_send_receipt',reason:asyncSend?'async_receipt':'invalid_send_receipt',requestSent:true}):new OneBotActionError(diagnostic));
           }
           return;
@@ -157,13 +162,13 @@ export class OneBotTransport implements Transport {
     });
     return this.ready;
   }
-  private call(action:Action,params:Record<string,unknown>,timeoutMs=10000):Promise<any>{
+  private call(action:Action,params:Record<string,unknown>,timeoutMs=10000,audio=false):Promise<any>{
     if(this.socket?.readyState!==1)return Promise.reject(new FishError('ONEBOT_NOT_CONNECTED'));
     if(this.pending.size>=32)return Promise.reject(new FishError('ONEBOT_BUSY'));
     const echo=randomUUID();return new Promise((resolve,reject)=>{
       const started=Date.now(),conversation=action==='send_private_msg'?'private:'+params.user_id:action==='send_group_msg'?String(params.group_id):'';
       const timer=setTimeout(()=>{this.pending.delete(echo);this.store.audit('qq-action',conversation,JSON.stringify({action,reason:'response_timeout',elapsedMs:Date.now()-started}));reject(new ProviderError('ONEBOT_ACTION_TIMEOUT',{action,stage:'wait_onebot_response',requestSent:true,elapsedMs:Date.now()-started,limitMs:timeoutMs}));},timeoutMs);timer.unref();
-      this.pending.set(echo,{resolve,reject,timer,action,started,conversation});
+      this.pending.set(echo,{resolve,reject,timer,action,started,conversation,audio});
       try{this.socket!.send(JSON.stringify({action,params,echo}));}catch{clearTimeout(timer);this.pending.delete(echo);reject(new ProviderError('ONEBOT_SEND_FAILED',{action,stage:'write_onebot_request',requestSent:false}));}
     });
   }
@@ -348,7 +353,7 @@ export class OneBotTransport implements Transport {
     const base=safePath(this.root,'runtime/outputs'),relative=path.relative(base,file).split(path.sep).join('/');
     if(!/\.(?:png|gif)$/i.test(relative)){
       const p=safePath(base,relative),st=fs.lstatSync(p);
-      if(!st.isFile()||st.nlink!==1||st.size>MAX_IMAGE_BYTES)throw new FishError('FILE_NOT_AVAILABLE');
+      if(!st.isFile()||st.nlink!==1||st.size>attachmentLimit(relative))throw new FishError('FILE_NOT_AVAILABLE');
       await this.attachment(message,fs.readFileSync(p),path.basename(p));return;
     }
     const png=verifyGeneratedImage(base,relative,10485760);
@@ -371,12 +376,27 @@ export class OneBotTransport implements Transport {
     if(original.length>MAX_IMAGE_BYTES)throw new FishError('QQ_MEDIA_TOO_LARGE');imageMime(original);
     return {messageId:await this.sendImage(message,original)};
   }
+  async canSendRecord():Promise<boolean>{
+    try{await this.open();return (await this.call('can_send_record',{}))?.yes===true;}
+    catch{return false;}
+  }
+  async voice(message:Message,original:Buffer,_name?:string):Promise<{messageId:string}>{
+    if(!this.allowed(message.group))throw new FishError('ONEBOT_GROUP_NOT_ALLOWED');
+    if(!Buffer.isBuffer(original)||!original.length||original.length>maxSongAudioBytes)throw new FishError('QQ_MEDIA_TOO_LARGE');
+    await this.open();
+    if(!this.allowed(message.group))throw new FishError('ONEBOT_GROUP_NOT_ALLOWED');
+    const target=this.target(message.group);
+    const receipt=await this.call(target.action,{...target.params,timeout:IMAGE_SEND_TIMEOUT_MS,
+      message:[{type:'record',data:{file:'base64://'+original.toString('base64')}}]},IMAGE_RESPONSE_TIMEOUT_MS,true);
+    const messageId=id(receipt?.message_id,true);if(!messageId)throw new FishError('ONEBOT_SEND_UNCONFIRMED');
+    return {messageId};
+  }
   async attachment(message:Message,original:Buffer,name:string):Promise<{messageId:string}>{
     if(!this.allowed(message.group))throw new FishError('ONEBOT_GROUP_NOT_ALLOWED');
-    fileName(name);if(original.length>MAX_IMAGE_BYTES)throw new FishError('QQ_FILE_TOO_LARGE');
+    fileName(name);if(original.length>attachmentLimit(name))throw new FishError('QQ_FILE_TOO_LARGE');
     await this.open();const target=this.target(message.group);
     const receipt=await this.call(target.action,{...target.params,timeout:IMAGE_SEND_TIMEOUT_MS,
-      message:[{type:'file',data:{file:'base64://'+original.toString('base64'),name}}]},IMAGE_RESPONSE_TIMEOUT_MS);
+      message:[{type:'file',data:{file:'base64://'+original.toString('base64'),name}}]},IMAGE_RESPONSE_TIMEOUT_MS,/^S[1-9]\d{0,18}\.mp3$/i.test(name));
     const messageId=id(receipt?.message_id,true);if(!messageId)throw new FishError('ONEBOT_SEND_UNCONFIRMED');return {messageId};
   }
   private async sendImage(message:Message,original:Buffer,sticker=false):Promise<string>{

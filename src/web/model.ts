@@ -16,6 +16,10 @@ export class WebModel {
     const live=provider??{kind:'deepseek',complete:(...args:Parameters<DeepSeekModel['complete']>)=>new DeepSeekModel(key(),cfg,http).complete(...args)};
     this.model=new BudgetedModel(live,ledger,cfg);
   }
+  completeMemory(...args:Parameters<BudgetedModel['complete']>){
+    if(this.mock)throw new FishError('EXTERNAL_PERSON_PROFILE_MODEL_UNAVAILABLE');
+    return this.model.complete(...args);
+  }
   async complete(group:string,messages:WireMessage[],tools:WebTool[],signal:AbortSignal,final=false,onReservation?:CompletionOptions['onReservation'],channel:PromptChannel='web'):Promise<WebCompletion>{
     signal.throwIfAborted();
     const cfg=this.cfg();

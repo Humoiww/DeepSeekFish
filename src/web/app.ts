@@ -2,6 +2,10 @@ import {projectTime,clockPrompt,modelTimeJson} from '../time.js';
 import {Affect} from '../affect.js';
 import {tiebaTextPosts} from '../search/tieba.js';
 import {toolFailure,toolArgs,withToolErrorHints,UnreadFeedback,actionState} from '../agent/tool-feedback.js';
+import {AskGptService} from '../ask-gpt/service.js';
+import {askGptTools,isAskGptTool,runAskGptTool} from '../ask-gpt/tools.js';
+import type {AskClient} from '../ask-gpt/client.js';
+import {PromptNumberGuard} from '../agent/prompt-numbers.js';
 import { networkPricing,toCny } from '../budget/pricing.js';
 import fs from 'node:fs';
 import { configureQQ,qqStatus,readQQSettings } from '../qq/settings.js';
@@ -13,7 +17,12 @@ import { Store,redact } from '../storage/db.js';
 import { Ledger,dayKey } from '../budget/ledger.js';
 import { Tasks } from '../codex/tasks.js';
 import { AppServerRunner,MockTaskRunner } from '../codex/runner.js';
-import { knowledgeTools,knowledgeSnapshot,updateKnowledge } from '../memory/knowledge.js';
+import { holdKnowledgeIds,knowledgeTools,knowledgeSnapshot,saveKnowledgeSettings,scheduleKnowledgeRenumber,updateKnowledge } from '../memory/knowledge.js';
+import { knowledgeOrganizeStatus } from '../memory/knowledge-organize.js';
+import { ExternalPeople } from '../memory/external-people.js';
+import { ExternalPeopleProfileWorker } from '../memory/external-people-worker.js';
+import { SelfExperienceWorker } from '../memory/self-experience-worker.js';
+import {EXPERIENCE_CATEGORIES,buildLifeAnchor,experienceChannels,experienceInput,recallExperiences,saveSelfExperienceSettings,selfExperienceSettings,type ExperienceChannel} from '../memory/self-experiences.js';
 import {browsePage,readPublic,type PublicReader} from '../search/public-web.js';
 import { webTools,browseTools } from '../search/tools.js';
 import { SearchService,DeepSeekSearchProvider,MockSearchProvider,searchEvidence } from '../search/provider.js';
@@ -125,7 +134,7 @@ export function createTiebaDismissals(store:Store){
   return {queue,status,attempt,dismiss};
 }
 
-export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imageRunner?:ImageRunner,quotaReader?:QuotaReader,publicReader:PublicReader=readPublic,tieba=new TiebaAccountClient()){
+export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imageRunner?:ImageRunner,quotaReader?:QuotaReader,publicReader:PublicReader=readPublic,tieba=new TiebaAccountClient(),askClient?:AskClient){
   prepare(root);loadSecrets(root);
   const store=new Store(root,mock?'webui-mock.sqlite':'webui.sqlite');
   const budgetStore=new Store(root,mock?'webui-mock-budget.sqlite':'fish.sqlite');
@@ -196,7 +205,10 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
     }
     if(!reply)throw new FishError('CORPUS_REPLY_NOT_CONFIRMED');return corpus.toggleLike(reply);
   };
-  const exploration=new ExplorationState(budgetStore,()=>liveModelConfig(validateConfig({...loadConfig(root),...JSON.parse(budgetStore.getMeta('settings')??'{}'),...readQQSettings(root)}),budgetStore));
+  const peopleConfig=()=>liveModelConfig(validateConfig({...loadConfig(root),...JSON.parse(budgetStore.getMeta('settings')??'{}'),...readQQSettings(root)}),budgetStore);
+  const exploration=new ExplorationState(budgetStore,peopleConfig);
+  const externalPeople=new ExternalPeople(root,mock);
+  const peopleOwner=()=>exploration.settings().owner;
   const activeExploration=()=>budgetStore.db.prepare("SELECT id,state,cancel FROM exploration_runs WHERE state IN ('queued','running') ORDER BY created DESC LIMIT 1").get()??null;
   store.db.exec(`CREATE TABLE IF NOT EXISTS web_sessions(id TEXT PRIMARY KEY,title TEXT,created INTEGER,updated INTEGER);
     CREATE TABLE IF NOT EXISTS web_turns(id TEXT PRIMARY KEY,sid TEXT,user TEXT,answer TEXT,trace TEXT,context TEXT,state TEXT,created INTEGER);`);
@@ -221,6 +233,7 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
   const credential=()=>{const config=cfg();return providerCredential(root,config.provider,config.keySlot);};
   const missingKey=()=>new FishError(cfg().provider==='opencode_go'?'OPENCODE_KEY_MISSING':'DEEPSEEK_KEY_MISSING');
   const ledger=new Ledger(budgetStore,cfg);
+  const askGpt=new AskGptService(root,budgetStore,()=>loadConfig(root),{client:askClient});
   const quota=new CodexQuotaMonitor(store,mock,quotaReader??new AppServerQuotaReader(root));
   const vision=createVisionInspector(root,budgetStore,(images,context)=>{
     const sharedRunner=imageRunner as (ImageRunner&Partial<VisionRunner>)|undefined;
@@ -230,6 +243,11 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
   const catalog=new OpenCodeCatalog(root,mock,http),provider=new RoutedChatModel(root,cfg,ledger,catalog,http,vision);
   const connection=new ConnectionProfiles(root,budgetStore,cfg);
   const model=new WebModel(credential,cfg,ledger,mock,http,provider);
+  const peopleProfiles=new ExternalPeopleProfileWorker(root,budgetStore,peopleConfig,
+    {complete:model.completeMemory.bind(model)},externalPeople,{owner:peopleOwner});
+  const experienceWorker=new SelfExperienceWorker(root,budgetStore,peopleConfig,
+    {complete:(...args)=>mock?Promise.resolve({text:'[]',usage:{input:0,output:0}}):model.completeMemory(...args)},{owner:peopleOwner});
+  const experienceOptions=()=>({accounts:privateQQNumbers(peopleConfig(),peopleOwner())});
   const search=new SearchService(mock?new MockSearchProvider():new DeepSeekSearchProvider(()=>deepseekCredential(root),cfg,http),ledger,cfg);
   const tasks=new Tasks(root,store,ledger,cfg,mock?new MockTaskRunner():new AppServerRunner(root));
   const images=new WebImages(root,store,ledger,cfg,mock,quota,imageRunner);
@@ -350,12 +368,16 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
     const memoryContext:WireMessage[]=recalled.events.length||recalled.needsReference?[{role:'user',content:modelTimeJson({memory:recalled})}]:[];
     const personaMessage:WireMessage={role:'system',content:personalityPrompt(root)};
     const current:WireMessage[]=[{role:'user',content:redact(text.trim())}],sent:WireMessage[]=[{role:'system',content:webPrompt(root)},...receipts,...memoryContext,...history];
-    const offered=mode==='agent'?tools.filter(t=>!['search_web','fetch_page','browse_page'].includes(t.function.name)||cfg().search).filter(t=>t.function.name!=='queue_codex'||settings.codexQueue):[];
+    const askTurn={calls:0};
+    const offered=mode==='agent'?[...tools.filter(t=>!['search_web','fetch_page','browse_page'].includes(t.function.name)||cfg().search).filter(t=>t.function.name!=='queue_codex'||settings.codexQueue),
+      ...(askGpt.allowed('web')?askGptTools:[])]:[];
     store.db.prepare('INSERT INTO web_turns VALUES (?,?,?,?,?,?,?,?)').run(turnId,s.id,current[0].content,'','[]','[]','running',Date.now());
     store.db.prepare('UPDATE web_sessions SET title=?,updated=? WHERE id=?').run(s.title==='新的对话'?redact(text.trim()).slice(0,26):s.title,Date.now(),s.id);
     let answer='',calls=0,mood:string|undefined;
+    let editedKnowledgeVersion:number|undefined;
     const saveTrace=()=>store.db.prepare('UPDATE web_turns SET trace=?,context=? WHERE id=?').run(JSON.stringify(diagnosticSafe(trace)),JSON.stringify(diagnosticSafe(current)),turnId);
     const record=(event:any,publish=true)=>{trace.push(event);saveTrace();if(publish)emit({type:'tool',event});};
+    const releaseKnowledge=holdKnowledgeIds(root);
     try{
       memory.record({id:turnId+':user',conversation:'web:'+s.id,actor:'webui-local',role:'user',text:current[0].content,at:Date.now(),source:'web'});
       if(!imageRequest){
@@ -400,7 +422,10 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
           try{
             if(!offered.some(t=>t.function.name===c.function.name))throw new FishError('TOOL_NOT_ALLOWED');
             const args=toolArgs(c.function.arguments);
-            const value=await execute(s,c.function.name,args,joined);
+            const value=await (isAskGptTool(c.function.name)?runAskGptTool(askGpt,c.function.name,args,{channel:'web',turn:askTurn,signal:joined,
+              privacy:new PromptNumberGuard([...sent,...current],budgetStore)}):execute(s,c.function.name,args,joined));
+            if(c.function.name==='update_knowledge'&&value&&typeof value==='object'&&'ok' in value&&value.ok===true&&
+              'version' in value&&typeof value.version==='number')editedKnowledgeVersion=value.version;
             result=withToolErrorHints(value);
             record({name:c.function.name,state:actionState(value),round,callId:c.id,args:toolArgs(c.function.arguments),result:redact(JSON.stringify(result))});
           }catch(e){result=toolFailure(e,c.function.name);record({name:c.function.name,state:'failed',round,callId:c.id,args:c.function.arguments,result:JSON.stringify(result),diagnostic:errorDiagnostic(e)});}
@@ -415,7 +440,10 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
       const error=joined.aborted?'CHAT_CANCELLED':codeOf(e);if(imageRequest)feedback.record('generate_image',toolFailure(e,'generate_image'));
       record({error,phase:'turn',diagnostic:errorDiagnostic(e),at:Date.now()},false);
       store.db.prepare("UPDATE web_turns SET answer=?,state='failed' WHERE id=?").run(error,turnId);emit({type:'error',error});
-    }finally{active.delete(s.id);}
+    }finally{
+      active.delete(s.id);releaseKnowledge();
+      if(editedKnowledgeVersion!==undefined)void scheduleKnowledgeRenumber(root,editedKnowledgeVersion);
+    }
   }
   function recover(){
     store.db.exec("UPDATE web_turns SET state='failed',answer='PROCESS_RESTART' WHERE state='running'; UPDATE tasks SET state='failed',result='PROCESS_RESTART_REQUIRES_REVIEW' WHERE state='running'");
@@ -423,8 +451,8 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
     budgetStore.db.exec("UPDATE reservations SET state='unknown',cost_status=CASE WHEN cost_status='held' THEN 'unknown' ELSE cost_status END WHERE state='held' AND grp LIKE 'web:%'");
   }
   async function close(){accepting=false;openCodeQuota.close();await qqBroker?.close();for(const c of active.values())c.abort();await tasks.stop();
-    while(active.size)await new Promise(resolve=>setTimeout(resolve,10));await quota.close();store.close();budgetStore.close();}
-  return {root,mock,token,
+    while(active.size)await new Promise(resolve=>setTimeout(resolve,10));await Promise.all([peopleProfiles.stop(),experienceWorker.stop()]);await quota.close();store.close();budgetStore.close();}
+  return {root,mock,token,askGpt,
     mediaList:(params:URLSearchParams)=>mediaGallery.list(params),mediaFile:(kind:unknown,id:unknown,preview=false)=>mediaGallery.file(kind,id,preview),
     corpus: (params:Record<string,unknown>)=>corpus.list(params),corpusSettings:(input:unknown)=>corpus.configure(input),corpusExtract:(input:unknown)=>corpus.requestExtraction(input),
     corpusCreate:(input:unknown)=>corpus.save(input,{human:true,origin:'webui'}),corpusUpdate:(input:unknown)=>corpus.update(input),
@@ -470,6 +498,44 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
         developmentRequested:input.runId===undefined?requestDevelopmentInterrupt(root,owner):[]};
     },
     persona:()=>({...personaSettings(root),codexDefaults:codexPromptDefaults}),savePersona:(input:unknown)=>savePersona(root,input),
+    knowledge:()=>({...knowledgeSnapshot(root),organize:knowledgeOrganizeStatus(budgetStore)}),
+    saveKnowledgeSettings:(input:unknown)=>({...saveKnowledgeSettings(root,input),organize:knowledgeOrganizeStatus(budgetStore)}),
+    experiencesView:(query:unknown={})=>{
+      const owner=peopleOwner(),options=experienceOptions();
+      return {...experienceWorker.data.list(owner,typeof query==='string'?{query}:query),
+        settings:selfExperienceSettings(budgetStore),categories:EXPERIENCE_CATEGORIES,ownerConfigured:!!owner,
+        lifeAnchorPublic:buildLifeAnchor(budgetStore,owner,{...options,visibility:'public'}),
+        lifeAnchorAll:buildLifeAnchor(budgetStore,owner,{...options,visibility:'all'}),workerStatus:experienceWorker.status()};
+    },
+    createExperience:(input:unknown)=>experienceWorker.data.save(peopleOwner(),input,experienceOptions()),
+    updateExperience:(input:unknown)=>{
+      const {id,...patch}=experienceInput(input,['id','date','category','title','story','tags','sources','visibility']);
+      return {ok:true,item:experienceWorker.data.update(peopleOwner(),id,patch,experienceOptions())};
+    },
+    deleteExperience:(input:unknown)=>experienceWorker.data.remove(peopleOwner(),experienceInput(input,['id']).id),
+    saveExperienceSettings:(input:unknown)=>({settings:saveSelfExperienceSettings(budgetStore,input)}),
+    extractExperiences:(input:unknown)=>experienceWorker.manualExtract(input),
+    debugRecallExperiences:(input:unknown)=>{
+      const {query,channel,limit}=experienceInput(input,['query','channel','limit']);
+      if(typeof query!=='string'||!query.trim()||query.length>1000||!experienceChannels.includes(channel as ExperienceChannel)||
+         limit!==undefined&&typeof limit!=='number')throw new FishError('SELF_EXPERIENCE_INPUT_INVALID');
+      return recallExperiences(budgetStore,peopleOwner(),query,{channel:channel as ExperienceChannel,
+        limit,includeEmptyGuidance:true,...experienceOptions()});
+    },
+    people:(input:Record<string,unknown>)=>({...externalPeople.list(peopleOwner(),input),organize:peopleProfiles.status()}),
+    personDetail:(platform:unknown,uid:unknown)=>externalPeople.detail(peopleOwner(),platform,uid),
+    savePeopleSettings:(input:unknown)=>peopleProfiles.configure(input),
+    organizePersonProfile:(input:unknown)=>peopleProfiles.organizeNow(input),
+    savePersonProfile:(input:Record<string,unknown>)=>{
+      if(Object.hasOwn(input,'source')||Object.hasOwn(input,'evidenceCount'))throw new FishError('EXTERNAL_PERSON_PROFILE_INVALID');
+      const owner=peopleOwner();
+      const accounts=privateQQNumbers({...loadConfig(root),...readQQSettings(root)},owner).filter((id):id is string=>!!id);
+      return externalPeople.saveProfile(owner,input,accounts);
+    },
+    deletePersonProfile:(input:Record<string,unknown>)=>{
+      if(Object.keys(input).some(key=>key!=='platform'&&key!=='uid'))throw new FishError('EXTERNAL_PERSON_PROFILE_INVALID');
+      return externalPeople.deleteProfile(peopleOwner(),input.platform,input.uid);
+    },
     prompts:()=>({systems:promptSystems(root),codexVision:codexVisionInstructions(root),knowledge:knowledgeSnapshot(root),latest:promptSnapshots(budgetStore)}),
     sessions,session,createSession,detail,configure,status,chat,tasks,recover,close,
     saveConnectionPreset:(input:Record<string,unknown>)=>{budgetStore.transaction(()=>connection.save(input));return status();},

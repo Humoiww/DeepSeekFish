@@ -54,10 +54,22 @@ const siteFolder='humoi-forge-InkFishChan';
 const maxSiteFileBytes=10*1024*1024;
 const maxSiteChangeBytes=20*1024*1024;
 const windowsDevSocket='/run/deepseekfish-windows-dev.sock';
-const agySessionSettings=JSON.stringify({
- agentMode:'plan',enableTerminalSandbox:false,
- permissions:{ask:[],allow:['command(*)']},
-});
+function agySessionSettings(appRoot:string){
+ // The read-only mount prevents writes, but fishops can still read credential files.
+ const privateAppPaths=[
+  'config/local.json','runtime/codex-home','runtime/probe-codex-home','runtime/tieba-account',
+  'runtime/data/admin-token','runtime/data/webui-admin-token','runtime/data/webui-secrets.json',
+  'runtime/data/onebot-credentials.json',
+ ];
+ const privateHomePaths=['.antigravity-hub-server','.aws','.bash_history','.codex','.config','.copilot',
+  '.gemini','.git-credentials','.local/share','.netrc','.npmrc','.ssh'];
+ const deny=[...privateAppPaths.map(name=>path.join(appRoot,name)),
+  ...privateHomePaths.map(name=>path.join(homedir(),name)),'/proc'].map(name=>'read_file('+name+')');
+ return JSON.stringify({
+  agentMode:'plan',enableTerminalSandbox:false,
+  permissions:{ask:[],allow:['command(*)','read_file(*)'],deny},
+ });
+}
 
 const gitEnv={PATH:'/usr/bin:/bin',LANG:'C.UTF-8',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0'};
 const policy=[
@@ -65,6 +77,8 @@ const policy=[
  '优先利用本会话已有上下文。只读核对最关键的少量源码或服务状态，拿到证据就答。可以用只读管道筛选结果。不要使用 invoke_subagent。',
  '肥鱼的活动与报错记录位于 /srv/deepseekfish/app/runtime/logs/，可用 fishops 权限直接只读查阅。',
  '闲聊和现有功能直接答复，需求有歧义就先问。确需改码且已授权时给 Codex 明确规格，详细实现留给 Codex。',
+ '规划新功能不得新增 systemd unit 或 socket。普通业务、工具、定时整理与 WebUI 放进现有 deepseekfish-qq 或 deepseekfish-web。确需 fishops 身份做只读代理时，复用已安装的 deepseekfish-ask-gpt 扩展路由或模块。',
+ '若必须改动 deploy/、src/development/ 或其他自动发布覆盖不到的基础设施，分诊时用 need_clarification 直接说明运维依赖，不委派 Codex，不发布无法独立生效的半成品。',
  '遵守 AGENTS.md 与 docs/project-conventions.md。分诊和评审只读，凭据、账号资料和宿主配置不属于授权。上线以实际回执为准。',
 ].join('\n');
 
@@ -519,7 +533,7 @@ class Bridge {
   active.controller.signal.throwIfAborted();
   const nodeBin=path.join(this.options.appRoot,'runtime/tools/node/bin');
   const env={...process.env,PATH:[nodeBin,process.env.PATH].filter(Boolean).join(path.delimiter),
-   ...(kind==='verify'?{NODE_OPTIONS:'--max-old-space-size=384'}:{})};
+   ...(kind==='verify'?{NODE_OPTIONS:'--max-old-space-size=768'}:{})};
   const title=kind==='verify'?(args[0]==='run'?'npm run build':'node --test · 单并发'):
    kind==='winws'?'winws job '+args[2]:'Antigravity CLI';
   const started=Date.now();
@@ -556,7 +570,7 @@ class Bridge {
   const timer=setInterval(capture,1500);
   const result=await this.execute('agy',agyBin,['-p',marker+'\n\n'+prompt,'--output-format','json',
    '--json-schema',path.join(this.schemaDir,stage+'.schema.json'),'--effort',effort,
-   '--settings',agySessionSettings,'--print-timeout',Math.max(60,Math.floor(stageTimeout/1000)-15)+'s',...(conversationId?['--conversation',conversationId]:[]),
+   '--settings',agySessionSettings(this.options.appRoot),'--print-timeout',Math.max(60,Math.floor(stageTimeout/1000)-15)+'s',...(conversationId?['--conversation',conversationId]:[]),
    ...(model?['--model',model]:[])],cwd,active,stageTimeout,'',512*1024).finally(()=>{
     clearInterval(timer);
     capture();
@@ -770,6 +784,12 @@ class Bridge {
   }
   if(triage.decision==='reply_only')return result;
   if(!triage.codexSpec||triage.alreadyImplemented)throw new FishError('DEV_AGY_CODEX_SPEC_INVALID');
+  if((triage.codexSpec.target??'main_repo')==='main_repo'&&triage.codexSpec.scopeFiles.some(name=>!allowedBridgePath(name))){
+   result.outcome='need_clarification';
+   result.summary.decision='need_clarification';
+   result.replyToFeiyu='本次规格涉及自动发布覆盖不到的文件。请主人先确认如何处理依赖的基础设施，再继续开发。';
+   return result;
+  }
   if(triage.codexSpec.target==='windows_workspace'){
    return await this.editWindows(request,active,triage.codexSpec,result);
   }

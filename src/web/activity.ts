@@ -24,7 +24,7 @@ const logFolders={qq:'runtime/logs/qq',news:'runtime/logs/daily-news',memory:'ru
 const summaryFile='runtime/cache/activity-summaries-v1.json';
 const maxLogBytes=16*1024*1024;
 const kinds=new Set(['qq','web','news','memory','diary','image','audit','exploration','development','chain','qq_access']);
-const isMemoryLog=(name:string)=>name.startsWith('memory-')||name.startsWith('curiosity-')||name.startsWith('corpus-');
+const isMemoryLog=(name:string)=>name.startsWith('memory-')||name.startsWith('curiosity-')||name.startsWith('corpus-')||name.startsWith('video-memory-')||name.startsWith('knowledge-organize-')||name.startsWith('ask-gpt-');
 const secret=/^(?:authorization|cookie|set-cookie|password|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|skey|p_skey|rkey)$/i;
 /** Log data is display-only. Never expose credentials, signed media handles or inline binaries. */
 export function activitySafe(value:any,root='',depth=0):any{
@@ -147,7 +147,7 @@ function parseLog(id:string,kind:ActivityKind,d:any,mtime:number):RecordItem{
     r.reply=obj(d.draft)?.text??'';r.state=({sent:'completed',published:'completed',completed:'completed',failed:'failed',unknown:'unconfirmed',publishing:'running',sending:'running',running:'running'} as any)[d.state]??'unknown';
     r.events=[{type:'result',name:r.title,result:d}];if(d.image_id)r.related=['image:'+d.image_id];if(d.error)r.errors=1;return r;
   }
-  r.title=d.kind==='corpus-extract'?(d.manual?'手动提取语料':d.source==='public'?'公域观察提梗':'QQ 会话提梗'):d.kind==='curiosity-summary'?'会话结束后的好奇心整理'+(d.groupName?' · '+d.groupName:''):kind==='exploration'?String(d.request??'自主探索'):kind==='qq'?String(d.request??'QQ 对话'):kind==='memory'?'后台记忆回顾':'早间新闻检索';
+  r.title=d.kind==='ask-gpt'?'Ask GPT 源码查证':d.kind==='knowledge-organize'?'知识库超阈值整理':d.kind==='video-memory'?'观影消化沉淀':d.kind==='corpus-extract'?(d.manual?'手动提取语料':d.source==='public'?'公域观察提梗':'QQ 会话提梗'):d.kind==='curiosity-summary'?'会话结束后的好奇心整理'+(d.groupName?' · '+d.groupName:''):kind==='exploration'?String(d.request??'自主探索'):kind==='qq'?String(d.request??'QQ 对话'):kind==='memory'?'后台记忆回顾':'早间新闻检索';
   traceRecord(r,d.trace??[]);if(['running','completed','failed','unconfirmed','paused','cancelled','interrupted'].includes(d.state))
     r.state=kind==='exploration'&&d.state==='paused'?'failed':d.state;
   return r;

@@ -47,6 +47,7 @@ export type VideoItem=NonNullable<ReturnType<typeof videoItem>>;
 export type VideoActor='fish'|'owner';
 type WatchLine={startMs:number;endMs:number;frameId:string|null;text:string;type:'speech'|'silent';sameFrameAsPrev:boolean};
 type Frame={scene:string;screenText:string};
+type WatchedRange=[start:number,end:number];
 export type WatchPack={video:VideoItem;page:number;lines:WatchLine[];frames:Record<string,Frame>;stats:JsonObject;models:JsonObject};
 const packError=()=>new FishError('BILIBILI_VIDEO_PACK_INVALID');
 function millis(value:unknown):value is number{return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0&&value<=86_400_000;}
@@ -130,6 +131,9 @@ export class BilibiliVideoStore{
     pack_sha256 TEXT,pack_json TEXT NOT NULL,stats_json TEXT,prepared_at INTEGER NOT NULL,total_lines INTEGER NOT NULL,PRIMARY KEY(bvid,page));
    CREATE TABLE IF NOT EXISTS bilibili_video_watch_state(owner TEXT NOT NULL,bvid TEXT NOT NULL,page INTEGER NOT NULL DEFAULT 1,
     cursor_line INTEGER NOT NULL DEFAULT 0,total_lines INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL,last_watched_at INTEGER NOT NULL,PRIMARY KEY(owner,bvid,page));
+   CREATE TABLE IF NOT EXISTS bilibili_video_watch_coverage(owner TEXT NOT NULL,bvid TEXT NOT NULL,page INTEGER NOT NULL,
+    pack_sha256 TEXT NOT NULL,ranges_json TEXT NOT NULL,finished_seq INTEGER UNIQUE,finished_at INTEGER,
+    PRIMARY KEY(owner,bvid,page,pack_sha256));
    CREATE TABLE IF NOT EXISTS bilibili_video_jobs(job_id TEXT PRIMARY KEY,owner TEXT NOT NULL,bvid TEXT NOT NULL,page INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL,stage TEXT,progress_json TEXT,error_code TEXT,error_message TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,
     function_name TEXT NOT NULL,args_json TEXT NOT NULL,source TEXT NOT NULL,result_json TEXT);
@@ -258,6 +262,25 @@ export class BilibiliVideoStore{
   const row=this.store.db.prepare('SELECT pack_json FROM bilibili_video_catalog WHERE bvid=? AND page=?').get(bvid,page);
   return row?JSON.parse(String(row.pack_json)):undefined;
  }
+ private recordCoverage(owner:string,bvid:string,page:number,hash:string,start:number,end:number,total:number,at:number){
+  const key=[owner,bvid,page,hash] as const;
+  const previous=this.store.db.prepare('SELECT ranges_json,finished_seq FROM bilibili_video_watch_coverage WHERE owner=? AND bvid=? AND page=? AND pack_sha256=?').get(...key);
+  if(previous?.finished_seq!=null||start===end&&!previous)return;
+  const ranges:WatchedRange[]=previous?JSON.parse(String(previous.ranges_json)):[];
+  if(start<end)ranges.push([start,end]);
+  const merged:WatchedRange[]=[];
+  for(const [from,to] of ranges.sort((a,b)=>a[0]-b[0])){
+   const last=merged.at(-1);
+   if(last&&from<=last[1])last[1]=Math.max(last[1],to);
+   else merged.push([from,to]);
+  }
+  // The playback cursor can jump. A digest needs actual coverage of this pack.
+  const complete=end===total&&merged.length===1&&merged[0][0]===0&&merged[0][1]===total;
+  const sequence=complete?Number(this.store.db.prepare('SELECT coalesce(max(finished_seq),0)+1 AS next FROM bilibili_video_watch_coverage').get()!.next):null;
+  this.store.db.prepare(`INSERT INTO bilibili_video_watch_coverage(owner,bvid,page,pack_sha256,ranges_json,finished_seq,finished_at) VALUES(?,?,?,?,?,?,?)
+   ON CONFLICT(owner,bvid,page,pack_sha256) DO UPDATE SET ranges_json=excluded.ranges_json,finished_seq=excluded.finished_seq,finished_at=excluded.finished_at`)
+   .run(...key,JSON.stringify(merged),sequence,complete?at:null);
+ }
  watchNext(owner:string,bvid:string,page:number,mode?:'scene'|'line',jumpToSec?:number){
   return this.store.transaction(()=>{
    const pack=this.pack(bvid,page);
@@ -280,10 +303,11 @@ export class BilibiliVideoStore{
      end++;
     }
    }
-   const finished=end>=totalLines;
+   const finished=end>=totalLines,at=this.now();
    this.store.db.prepare(`INSERT INTO bilibili_video_watch_state VALUES(?,?,?,?,?,?,?) ON CONFLICT(owner,bvid,page) DO UPDATE SET
     cursor_line=excluded.cursor_line,total_lines=excluded.total_lines,status=excluded.status,last_watched_at=excluded.last_watched_at`)
-    .run(owner,bvid,page,end,totalLines,finished?'finished':'watching',this.now());
+    .run(owner,bvid,page,end,totalLines,finished?'finished':'watching',at);
+   if(catalog.packSha256)this.recordCoverage(owner,bvid,page,catalog.packSha256,start,end,totalLines,at);
    const sameFrameAsPrev=!!first&&start>0&&start===catalog.watchedLines&&first.sameFrameAsPrev&&jumpToSec===undefined;
    const lines=pack.lines.slice(start,end);
    const frames=new Map<string,Frame&{frameId:string;startSec:number}>();
@@ -294,7 +318,7 @@ export class BilibiliVideoStore{
    const single=frames.size===1?frames.values().next().value:undefined;
    const reusedFirstFrame=sameFrameAsPrev?first.frameId:null;
    const singleNewFrame=single?.frameId!==reusedFirstFrame?single:undefined;
-   return {bvid,page,mode:kind,
+   return {bvid,page,title:catalog.title??pack.video.title,mode:kind,
     paceHint:finished?undefined:'想吐槽的话，可以在下一轮动作的同一条回复里，用第一人称带一句刚看到的感受。随时可以留个断点，下次探索接着看。',
     startSec:first?first.startMs/1000:undefined,endSec:first?endMs/1000:undefined,
     watchedLines:end,totalLines,progressPercent:Math.round(100*end/totalLines),finished,

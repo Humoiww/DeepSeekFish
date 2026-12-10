@@ -1,0 +1,12 @@
+[Unit]
+Description=DeepSeekFish read-only Ask GPT socket
+
+[Socket]
+ListenStream=/run/deepseekfish-ask-gpt.sock
+SocketUser=fishops
+SocketGroup=deepseekfish
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

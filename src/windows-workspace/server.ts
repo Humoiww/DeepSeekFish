@@ -11,6 +11,7 @@ import {
  type FunctionName,type JsonObject,
 } from './protocol.js';
 import {videoFunctions,waitsForInteractiveVideoReceipt} from './video-protocol.js';
+import {singFunctions} from './sing-protocol.js';
 import {boundedInteger,devFunctions,devOwner,devWritablePath} from './dev-protocol.js';
 import {WorkspaceQueue} from './queue.js';
 
@@ -162,23 +163,23 @@ export function workspaceBridge(queue:WorkspaceQueue,{
     capabilities:qqFunctions.filter(name=>workerCapabilities.includes(name)),progress:queue.progress({excludeOwner:devOwner})});
   }
   const route=request.url??'';
-  if(request.method!=='POST'||!['/v1/submit','/v1/status','/v1/video-submit','/v1/video-status'].includes(route)){
+  if(request.method!=='POST'||!['/v1/submit','/v1/status','/v1/video-submit','/v1/video-status','/v1/sing-submit','/v1/sing-status'].includes(route)){
    throw new HttpProblem(404,'not_found','No local workspace route matches this request.');
   }
-  const video=route.startsWith('/v1/video-'),submitting=route.endsWith('submit');
-  const keys=submitting?(video?['owner','requestId','function','args']:['owner','requestId','args','page']):['owner','jobId'];
+  const video=route.startsWith('/v1/video-'),sing=route.startsWith('/v1/sing-'),submitting=route.endsWith('submit');
+  const keys=submitting?(video||sing?['owner','requestId','function','args']:['owner','requestId','args','page']):['owner','jobId'];
   const input=expectFields(await readJson(request),keys),owner=input.owner;
   if(typeof owner!=='string'||!ownerPattern.test(owner))throw new FishError('WINDOWS_WORKSPACE_NOT_ALLOWED');
-  const read=(id:string)=>video?queue.videoReceipt(owner,id,workerOnline()):queue.receipt(owner,id,workerOnline('workspace.fs'));
+  const read=(id:string)=>sing?queue.singReceipt(owner,id,workerOnline()):video?queue.videoReceipt(owner,id,workerOnline()):queue.receipt(owner,id,workerOnline('workspace.fs'));
   if(!submitting){
    if(typeof input.jobId!=='string'||!jobIdPattern.test(input.jobId))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
    return json(response,200,read(input.jobId));
   }
   if(typeof input.requestId!=='string'||!/^[a-f0-9]{64}$/.test(input.requestId))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
-  const name=video?videoFunctions.find(name=>name===input.function):'workspace.fs';
+  const name=sing?singFunctions.find(name=>name===input.function):video?videoFunctions.find(name=>name===input.function):'workspace.fs';
   if(!name)throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
   let id:string;
-  if(video){
+  if(video||sing){
    id=queue.submit(owner,input.requestId,name,input.args);
   }else{
    const args=workspaceArgs(input.args);
@@ -186,7 +187,7 @@ export function workspaceBridge(queue:WorkspaceQueue,{
    id=queue.submit(owner,input.requestId,'workspace.fs',args,args.op==='read_text'?workspacePage(input.page):undefined);
   }
   const receipt=read(id);
-  const pending=video?['queued','leased'].includes(String(receipt.status)):'pending' in receipt&&receipt.pending===true;
+  const pending=video||sing?['queued','leased'].includes(String(receipt.status)):'pending' in receipt&&receipt.pending===true;
   if(!pending||!workerOnline(name)||('deliveryStatus' in receipt&&receipt.deliveryStatus==='unknown'))return json(response,200,receipt);
   await waitForReceipt(events,id,response,waitsForInteractiveVideoReceipt(name)?interactiveVideoWaitMs:shortWaitMs);
   if(!response.destroyed)json(response,200,read(id));

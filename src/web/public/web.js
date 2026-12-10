@@ -493,13 +493,13 @@ async function start(){
 void start();setInterval(async()=>{if((token||tailnetOwner)&&!$('auth-dialog').open){try{renderStatus(await api('status'));}catch{}}},6000);
 
 let personaRevision='',promptView,codexDefaults;
-const personaTabs=[['edit','persona-editor'],['view','persona-viewer'],['codex','persona-codex']];
+const personaTabs=[['edit','persona-editor'],['view','persona-viewer'],['codex','persona-codex'],['knowledge','persona-knowledge'],['experience','persona-experience']];
 function personaTab(tab){
   for(const [name,panel] of personaTabs){
     $(panel).hidden=name!==tab;
     $('persona-'+name+'-tab').setAttribute('aria-pressed',String(name===tab));
   }
-  $('persona-save').hidden=tab==='view';
+  $('persona-save').hidden=tab==='view'||tab==='knowledge'||tab==='experience';
   $('persona-save').textContent=tab==='codex'?'保存 Codex 提示词':'保存人格';
 }
 function addPersonaBlock(block={title:'补充',text:''}){
@@ -525,7 +525,10 @@ function renderPromptView(){
   $('prompt-system').value=(codex?promptView.codexVision:promptView.systems?.[channel])??'';
   $('prompt-history').hidden=codex;
   $('prompt-refresh').hidden=codex;
-  $('prompt-info').textContent=codex?'预览包含程序附加的 JSON 格式。实际调用也会附带只读安全指令。':'知识库 '+(promptView.knowledge?.tokens??0)+' / 5000 tokens。末尾颜文字为本次预览抽样，动态上下文及实际抽样见下方请求记录。';
+  const knowledge=promptView.knowledge;
+  const usage=knowledge?`知识库 ${knowledge.tokens} / ${knowledge.limit} tokens。整理提醒阈值 ${knowledge.remindThreshold||'已关闭'}。`:'';
+  $('prompt-info').textContent=codex?'预览包含程序附加的 JSON 格式。实际调用也会附带只读安全指令。':
+    usage+'末尾颜文字为本次预览抽样，动态上下文及实际抽样见下方请求记录。';
   const latest=promptView.latest?.[channel];
   $('prompt-record-info').textContent=latest?'实际调用时间：'+quotaTime(latest.at/1000)+'。下方保留该次发送的文本、工具与参数。':'更新后这个入口尚无请求记录。下一次调用会自动记录，不为查看提示词额外调用模型。';
   $('prompt-record').value=latest?JSON.stringify(latest.request,null,2):'';
@@ -553,14 +556,51 @@ function fillCodexPrompts(config){
   $('persona-codex-image').value=config.codexImageGuidance??'';
 }
 $('persona-edit-tab').onclick=()=>personaTab('edit');
-$('persona-view-tab').onclick=()=>{personaTab('view');renderPromptView();};
+$('persona-view-tab').onclick=()=>{personaTab('view');void refreshPromptView().catch(e=>{$('persona-error').textContent=explain(e.message);});};
 $('persona-codex-tab').onclick=()=>personaTab('codex');
+$('persona-knowledge-tab').onclick=()=>{personaTab('knowledge');void loadKnowledge();};
+$('persona-experience-tab').onclick=()=>{personaTab('experience');void window.loadExperiences?.();};
 $('persona-codex-reset-vision').onclick=()=>{$('persona-codex-vision').value=codexDefaults?.codexVisionPrompt??'';};
 $('persona-codex-reset-image').onclick=()=>{$('persona-codex-image').value=codexDefaults?.codexImageGuidance??'';};
 $('persona-add').onclick=()=>addPersonaBlock();$('prompt-channel').onchange=renderPromptView;
 $('prompt-refresh').onclick=async()=>{try{await refreshPromptView();}catch(e){$('persona-error').textContent=explain(e.message);}};
 async function copyPrompt(id){const text=$(id);try{if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(text.value);else{text.focus();text.select();if(!document.execCommand('copy'))throw Error();}toast('已复制');}catch{text.focus();text.select();toast('已选中文字，可长按复制');}}
 $('prompt-copy').onclick=()=>copyPrompt('prompt-system');$('prompt-record-copy').onclick=()=>copyPrompt('prompt-record');
+function renderKnowledge(knowledge){
+  $('knowledge-usage').textContent=`${knowledge.tokens} / ${knowledge.limit}`;
+  $('knowledge-threshold-value').textContent=knowledge.remindThreshold||'已关闭';
+  $('knowledge-count').textContent=knowledge.lines.length;
+  $('knowledge-version').textContent=knowledge.version;
+  const reminder=knowledge.remindThreshold===0?'整理提醒已关闭。':knowledge.needsOrganize?'已超过整理提醒阈值。':'当前用量低于或等于整理提醒阈值。';
+  $('knowledge-reminder').textContent=reminder+(knowledge.organize?.running?'后台正在整理知识库。':'');
+  $('knowledge-limit').value=knowledge.limit;
+  $('knowledge-threshold').value=knowledge.remindThreshold;
+  $('knowledge-threshold').max=knowledge.limit;
+  $('knowledge-content').value=knowledge.content;
+}
+let knowledgeLoading=false;
+async function loadKnowledge(settings){
+  if(knowledgeLoading)return;
+  knowledgeLoading=true;
+  $('knowledge-settings-save').disabled=true;$('knowledge-refresh').disabled=true;
+  $('knowledge-error').textContent='';$('knowledge-feedback').textContent=settings?'保存中…':'加载中…';
+  try{
+    renderKnowledge(settings?await api('knowledge/settings',settings):await api('knowledge'));
+    $('knowledge-feedback').textContent=settings?'知识库设置已保存。':'';
+  }catch(error){
+    $('knowledge-feedback').textContent='';
+    $('knowledge-error').textContent=error.message==='KNOWLEDGE_SETTINGS_INVALID'?'请填写 1000～20000 的整数上限，以及 0 至上限之间的整数阈值。':explain(error.message);
+  }finally{
+    knowledgeLoading=false;$('knowledge-settings-save').disabled=false;$('knowledge-refresh').disabled=false;
+  }
+}
+$('knowledge-limit').oninput=()=>{$('knowledge-threshold').max=$('knowledge-limit').value||'20000';};
+$('knowledge-refresh').onclick=()=>loadKnowledge();
+$('knowledge-copy').onclick=()=>copyPrompt('knowledge-content');
+$('knowledge-settings-form').onsubmit=e=>{
+  e.preventDefault();
+  void loadKnowledge({limit:$('knowledge-limit').valueAsNumber,remindThreshold:$('knowledge-threshold').valueAsNumber});
+};
 $('persona-form').onsubmit=async e=>{
   e.preventDefault();const button=$('persona-save');button.disabled=true;$('persona-error').textContent='';$('persona-saved').textContent='';
   try{

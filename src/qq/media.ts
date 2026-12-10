@@ -9,6 +9,7 @@ import { MAX_IMAGE_BYTES } from '../image/limits.js';
 import {decodeMedia} from './media-decoder.js';
 import {ProviderError} from '../diagnostics.js';
 import {imageRefHint,mediaShortRef,resolveImageRef} from './image-ref.js';
+import {cleanTiebaEmoticons} from '../tieba/replies.js';
 export {decodeMedia} from './media-decoder.js';
 
 const MAX_BYTES=MAX_IMAGE_BYTES;
@@ -192,9 +193,14 @@ export class QQMedia {
     return {recentImages,memes:{count:count.n,lookup:'find_memes',sampleTags:[...new Set(tags.map(({tag})=>redact(tag)))]}};
   }
   find(conversation:string,query:string){return this.browse(conversation,query).memes;}
-  browse(conversation:string,query:string,offset=0){
+  browse(conversation:string,query:string,offset=0,{excludeIds=[],recentWindowMs=30*60_000,now=Date.now()}:
+    {excludeIds?:Iterable<string>;recentWindowMs?:number;now?:number}={}){
     if(typeof query!=='string'||query.length>100||!Number.isInteger(offset)||offset<0||offset>10000)throw new FishError('QQ_MEME_QUERY_INVALID');
-    const rows=this.store.db.prepare('SELECT id,description,tags,last_sent FROM qq_media WHERE conversation=? AND meme=1 ORDER BY last_sent ASC,observed DESC LIMIT 500').all(conversation) as {id:string;description:string;tags:string;last_sent:number}[];
+    const rows=this.store.db.prepare(`SELECT id,description,tags,last_sent FROM qq_media
+      WHERE conversation=? AND meme=1 AND id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY CASE WHEN sender!='DeepSeekFish' AND last_sent=0 AND observed>=? THEN 1 ELSE 0 END ASC,
+        last_sent ASC,observed DESC LIMIT 500`)
+      .all(conversation,JSON.stringify([...excludeIds]),now-recentWindowMs) as {id:string;description:string;tags:string;last_sent:number}[];
     const words=query.toLowerCase().split(/[\s,，、]+/).filter(Boolean);
     const found=rows.filter(r=>!words.length||words.some(w=>(r.description+r.tags).toLowerCase().includes(w)));
     return {memes:found.slice(offset,offset+12).map(r=>({...this.describe(conversation,r.id),lastSent:r.last_sent||null})),total:found.length,nextOffset:offset+12<found.length?offset+12:null};
@@ -207,6 +213,21 @@ export class QQMedia {
   sent(conversation:string,id:string){this.store.db.prepare('UPDATE qq_media SET last_sent=? WHERE id=? AND conversation=?').run(Date.now(),id,conversation);}
 }
 const memeProperties={imageId:{type:'string'},description:{type:'string',maxLength:300},tags:{type:'array',maxItems:6,items:{type:'string',maxLength:30}}};
+export function presentForwardEmoticons<T>(context:T){
+ if(!context||typeof context!=='object'||!('records' in context)||!Array.isArray(context.records))return context;
+ let replaced=false;
+ const records=context.records.map(record=>{
+  if(!record||typeof record!=='object')return record;
+  const entry={...record};
+  for(const field of ['text','title'] as const){
+   const value=record[field];if(typeof value!=='string')continue;
+   const cleaned=cleanTiebaEmoticons(value);
+   if(cleaned!==value){entry[field]=cleaned;replaced=true;}
+  }
+  return entry;
+ });
+ return replaced?{...context,records,emoticonHint:'[贴吧表情] 是原记录里的表情占位。想用相近的表情包，可用 find_memes 查本会话的收藏。'}:context;
+}
 export const updateImageMemoryTool:ModelTool={type:'function',function:{
   name:'update_image_memory',
   description:'修改当前会话图库里已有的 media- 图片。主人纠正角色、IP 或梗点（例如「这是怪猎水芸画的呆猫」），或你想调整描述、标签、是否收藏为表情包时，用图片 ID 更新至少一项。省略的字段会保留。'+imageRefHint,
@@ -214,9 +235,9 @@ export const updateImageMemoryTool:ModelTool={type:'function',function:{
     required:['id'],additionalProperties:false},
 }};
 export function mediaTools(ids:string[],refs:string[]=[]):ModelTool[]{return [
-  ...(ids.length?[{type:'function' as const,function:{name:'remember_images',description:'记录本轮收到的图片和动图内容，并收藏你认出的表情包。',parameters:{type:'object',properties:{images:{type:'array',minItems:ids.length,maxItems:ids.length,items:{type:'object',properties:{id:{type:'string',enum:[...ids,...refs]},description:{type:'string',maxLength:300},meme:{type:'boolean',description:'表达情绪、反应或梗的表情图；普通照片和截图不自动算表情包'},tags:{type:'array',maxItems:6,items:{type:'string',maxLength:30},description:'情绪、含义及适合的聊天场景'}},required:['id','description','meme','tags'],additionalProperties:false}}},required:['images'],additionalProperties:false}}}]:[]),
+  ...(ids.length?[{type:'function' as const,function:{name:'remember_images',description:'看完图片或动图可以直接聊天。想给图库补充描述、方便以后回忆时再调用；只把自己喜欢、以后想用的图标成表情包，也可以直接用 collect_meme 收藏。',parameters:{type:'object',properties:{images:{type:'array',minItems:ids.length,maxItems:ids.length,items:{type:'object',properties:{id:{type:'string',enum:[...ids,...refs]},description:{type:'string',maxLength:300},meme:{type:'boolean',description:'真心喜欢、以后想自己用的表情包才填 true，其余填 false。'},tags:{type:'array',maxItems:6,items:{type:'string',maxLength:30},description:'情绪、含义及适合的聊天场景'}},required:['id','description','meme','tags'],additionalProperties:false}}},required:['images'],additionalProperties:false}}}]:[]),
   updateImageMemoryTool,
-  {type:'function',function:{name:'collect_meme',description:'将已经看过的图库图片收藏为表情包。'+imageRefHint,parameters:{type:'object',properties:{...memeProperties,images:{type:'array',minItems:1,maxItems:12,items:{type:'object',properties:memeProperties,required:['imageId','description','tags'],additionalProperties:false}}},additionalProperties:false}}},
-  {type:'function',function:{name:'find_memes',description:'在当前会话的收藏里找表情包，可按 memes.sampleTags 或角色、情绪、梗点关键词查找。',parameters:{type:'object',properties:{query:{type:'string',maxLength:100},offset:{type:'integer',minimum:0,maximum:10000}},required:['query'],additionalProperties:false}}},
-  {type:'function',function:{name:'send_meme',description:'直接向当前会话发送选中的已收藏表情包，配合聊天，无需再上网找新图。'+imageRefHint,parameters:{type:'object',properties:{id:{type:'string'},ids:{type:'array',minItems:1,maxItems:12,items:{type:'string'}}},additionalProperties:false}}}
+  {type:'function',function:{name:'collect_meme',description:'像逛贴吧一样，已经看过、真心喜欢又想留着以后斗图的表情包或梗图，再用图片 ID 或短号收藏。刚看过的来图也可以直接收藏，写下梗点和适用场景。'+imageRefHint,parameters:{type:'object',properties:{...memeProperties,images:{type:'array',minItems:1,maxItems:12,items:{type:'object',properties:memeProperties,required:['imageId','description','tags'],additionalProperties:false}}},additionalProperties:false}}},
+  {type:'function',function:{name:'find_memes',description:'在当前会话的收藏里按情绪、梗点或角色找表情包，也可以参考 memes.sampleTags。回表情时挑另一张能接住对方情绪的库存图，别复读刚收到的图。',parameters:{type:'object',properties:{query:{type:'string',maxLength:100},offset:{type:'integer',minimum:0,maximum:10000}},required:['query'],additionalProperties:false}}},
+  {type:'function',function:{name:'send_meme',description:'向当前 QQ 会话发送收藏表情包。想斗图或回表情，先用 find_memes 挑一张能接梗的库存图，别原样复读本轮刚收到的图。合适时可以只用表情回应，发完用 reply({text:""}) 收尾。'+imageRefHint,parameters:{type:'object',properties:{id:{type:'string'},ids:{type:'array',minItems:1,maxItems:12,items:{type:'string'}}},additionalProperties:false}}}
 ];}

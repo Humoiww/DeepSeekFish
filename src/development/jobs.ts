@@ -5,7 +5,7 @@ import {FishError} from '../types.js';
 import type {Tree} from './workspace.js';
 import type {Answers,Question} from './clarification.js';
 import type {DevelopmentIntent} from './intake.js';
-import type {Store} from '../storage/db.js';
+import {redact,type Store} from '../storage/db.js';
 import type {AgyDelivery,AgyStage,AgyTurnResult} from './agy-bridge-types.js';
 
 export type Request={source:string;messageId:string;text:string;at:number;taskRef?:string;intent?:DevelopmentIntent;activityChainId?:string};
@@ -28,6 +28,7 @@ export type Job={
  reason?:string;report?:string;
 };
 export type Lease={id:string;grant:string;version:number};
+export const neonNoticePrefix='Neon猫猫:_';
 const terminal=(job:Job)=>['done','blocked','cancelled'].includes(job.phase);
 const pendingIncoming='handled IS NULL AND requested IS NOT NULL';
 const incomingAction="json_extract(body,'$.intent.action')";
@@ -237,15 +238,21 @@ export class Jobs{
  update(lease:Lease,change:Partial<Job>){
   return this.tx(()=>{const job=this.guard(lease);Object.assign(job,change);this.save(job);return job;});
  }
- notify(id:string,body:string){
-  this.db.prepare('INSERT OR IGNORE INTO notices(id,text,created,narrate) VALUES (?,?,?,1)').run(id,body,Date.now());
+ notify(id:string,body:string,created=Date.now()){
+  this.db.prepare('INSERT OR IGNORE INTO notices(id,text,created,narrate) VALUES (?,?,?,1)').run(id,body,created);
  }
  finish(lease:Lease,phase:'done'|'blocked',reason:string,report:string,finalize?:(job:Job)=>void){
   this.tx(()=>{
    const job=this.guard(lease);
    finalize?.(job);
    this.save({...job,phase,reason,report,grant:''});
-   if(!job.requests[0]?.activityChainId)this.notify('terminal:'+job.id,report);
+   if(job.requests[0]?.activityChainId)return;
+   const now=Date.now();
+   if(job.backend==='agy'&&job.codexText?.trim()){
+    this.db.prepare('INSERT OR IGNORE INTO notices(id,text,created,narrate,spoken) VALUES (?,?,?,0,?)')
+     .run('neon:'+job.id,job.codexText,now,neonNoticePrefix+redact(job.codexText.trim())+'_');
+   }
+   this.notify('terminal:'+job.id,report,now+1);
   });
  }
 }

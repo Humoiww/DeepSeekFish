@@ -8,6 +8,7 @@ import { safePath } from '../paths.js';
 import { FishError,codeOf } from '../types.js';
 import type { WebApp } from './app.js';
 import { bilibiliAccount } from './bilibili.js';
+import {toolFailure} from '../agent/tool-feedback.js';
 
 async function body(req:IncomingMessage,limit=32768):Promise<any>{
   const chunks:Buffer[]=[];let length=0;
@@ -47,6 +48,9 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
       const webAsset=url.pathname==='/web.js'?url.searchParams.get('asset'):null;
       assets['/media.js']=['media.js','text/javascript'];
       assets['/bilibili.js']=['bilibili.js','text/javascript'];
+      assets['/ask-gpt.js']=['ask-gpt.js','text/javascript'];
+      assets['/people.js']=['people.js','text/javascript'];
+      assets['/experiences.js']=['experiences.js','text/javascript'];
       if(req.method==='GET'&&(url.pathname==='/portrait.webp'||url.pathname==='/portrait-parts.webp'||webAsset==='portrait-parts')){
         const name=url.pathname==='/portrait.webp'?'portrait.webp':'portrait-parts.webp';
         res.setHeader('Content-Type','image/webp');
@@ -185,6 +189,23 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
       }
       else if(req.method==='GET'&&url.pathname==='/api/persona')value=app.persona();
       else if(req.method==='GET'&&url.pathname==='/api/prompts')value=app.prompts();
+      else if(req.method==='GET'&&url.pathname==='/api/knowledge')value=app.knowledge();
+      else if(req.method==='GET'&&url.pathname==='/api/experiences')value=app.experiencesView({
+        query:url.searchParams.get('query')??undefined,category:url.searchParams.get('category')??undefined,
+        visibility:url.searchParams.get('visibility')??undefined,offset:Number(url.searchParams.get('offset')??0),
+        limit:Number(url.searchParams.get('limit')??20),
+      });
+      else if(req.method==='GET'&&url.pathname==='/api/people')value=app.people({
+        platform:url.searchParams.get('platform')??undefined,query:url.searchParams.get('query')??undefined,
+        status:url.searchParams.get('status')??undefined,
+        offset:Number(url.searchParams.get('offset')??0),limit:Number(url.searchParams.get('limit')??20),
+      });
+      else if(req.method==='GET'&&url.pathname==='/api/people/detail')value=app.personDetail(url.searchParams.get('platform'),url.searchParams.get('uid'));
+      else if(req.method==='GET'&&url.pathname==='/api/ask-gpt')value=await app.askGpt.status();
+      else if(req.method==='GET'&&url.pathname==='/api/ask-gpt/models')value=await app.askGpt.models();
+      else if(req.method==='GET'&&url.pathname==='/api/ask-gpt/notes')value=await app.askGpt.searchNotes({
+        id:url.searchParams.get('id')??undefined,query:url.searchParams.get('query')??undefined,offset:Number(url.searchParams.get('offset')??0),
+      });
       else if(req.method==='GET'&&url.pathname==='/api/qq')value=await app.qqStatus();
       else if(req.method==='GET'&&url.pathname==='/api/sessions')value=app.sessions();
       else if(req.method==='GET'&&url.pathname==='/api/session')value=app.detail(url.searchParams.get('id'));
@@ -246,6 +267,29 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
           value={launchUrl:origin+'/#bootstrap='+bootstrap,mock:app.mock};
         }
         else if(url.pathname==='/api/persona')value=app.savePersona(b);
+        else if(url.pathname==='/api/knowledge/settings')value=app.saveKnowledgeSettings(b);
+        else if(url.pathname==='/api/experiences')value=app.createExperience(b);
+        else if(url.pathname==='/api/experiences/update')value=app.updateExperience(b);
+        else if(url.pathname==='/api/experiences/delete')value=app.deleteExperience(b);
+        else if(url.pathname==='/api/experiences/settings')value=app.saveExperienceSettings(b);
+        else if(url.pathname==='/api/experiences/extract')value=await app.extractExperiences(b);
+        else if(url.pathname==='/api/experiences/debug-recall')value=app.debugRecallExperiences(b);
+        else if(url.pathname==='/api/people/profile')value=app.savePersonProfile(b);
+        else if(url.pathname==='/api/people/delete-profile')value=app.deletePersonProfile(b);
+        else if(url.pathname==='/api/people/settings')value=app.savePeopleSettings(b);
+        else if(url.pathname==='/api/people/organize')value=await app.organizePersonProfile(b);
+        else if(url.pathname==='/api/ask-gpt/settings')value={settings:app.askGpt.saveSettings(b)};
+        else if(url.pathname==='/api/ask-gpt/notes')value=await app.askGpt.saveNote(b,undefined,false);
+        else if(url.pathname==='/api/ask-gpt/notes/update')value=await app.askGpt.saveNote(b,undefined,true);
+        else if(url.pathname==='/api/ask-gpt/notes/delete')value=app.askGpt.deleteNote(b);
+        else if(url.pathname==='/api/ask-gpt/cache/clear')value=app.askGpt.clearCache(b);
+        else if(url.pathname==='/api/ask-gpt/test'){
+          const abort=new AbortController(),disconnect=()=>{if(!res.writableEnded)abort.abort();};
+          res.once('close',disconnect);
+          try{value=await app.askGpt.ask(b,{channel:'web',signal:abort.signal});}
+          catch(error){res.statusCode=400;value=toolFailure(error,'ask_gpt');}
+          finally{res.removeListener('close',disconnect);}
+        }
         else if(url.pathname==='/api/exploration/settings')value=app.exploration.save(b);
         else if(url.pathname==='/api/exploration/daily-post')value=app.exploration.setDailyPost(b);
         else if(url.pathname==='/api/exploration/run')value=app.exploration.manual();

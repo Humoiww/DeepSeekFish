@@ -8,7 +8,7 @@
     "node": ">=24.9.0"
   },
   "scripts": {
-    "build": "node scripts/prepare-tokenizer.mjs && tsc -p tsconfig.json",
+    "build": "node -e \"require('node:fs').rmSync('dist/tests',{recursive:true,force:true})\" && node scripts/prepare-tokenizer.mjs && tsc -p tsconfig.json",
     "test": "npm run build && node --test --test-isolation=none --test-concurrency=1 dist/tests/*.test.js && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/test_development_deploy.py",
     "start": "node dist/src/cli.js start",
     "mock": "node dist/src/cli.js start --mock",

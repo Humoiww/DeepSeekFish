@@ -301,12 +301,7 @@ export class TiebaBrowser implements AccountBrowser {
   this.prepareStep='fill_reply_editor';
   const editor=`(${this.webScope})?.querySelector('#tb-editor-pb-content .ql-editor[contenteditable=true]')`,content=request.editorContent??request.fields.content;
   await this.openReplyEditor(replyControl,editor);
-  await this.clickElement(editor);
-  const session=await this.session();
-  await this.pipe.call('Input.dispatchKeyEvent',{type:'keyDown',key:'a',modifiers:2,windowsVirtualKeyCode:65},session);await this.pipe.call('Input.dispatchKeyEvent',{type:'keyUp',key:'a',modifiers:2,windowsVirtualKeyCode:65},session);
-  await this.pipe.call('Input.insertText',{text:content},session);
-  const matches=await this.evaluate(`(()=>{const e=${editor};return (e?.innerText||'').replace(/\\s+/g,'')===${JSON.stringify(content.replace(/\s+/g,''))};})()`);
-  if(!matches)throw new FishError('TIEBA_WEB_CONTENT_NOT_VERIFIED');
+  await this.fillEditor(editor,content);
   if(request.imagePaths?.length)await this.attachReplyImages(editor,request.imagePaths);
   return {prepared:true,transport:'official_web',action:request.action,threadId:request.fields.tid,ready:!this.webGate.outcome};
  }
@@ -357,13 +352,19 @@ export class TiebaBrowser implements AccountBrowser {
   const contentSelector='#tb-editor-content';
   for(const [selector,text] of [['#tb-editor-title',request.fields.title],[contentSelector,request.editorContent??request.fields.content]]){
    const editor=`document.querySelector(${JSON.stringify('#publish '+selector+' .ql-editor[contenteditable=true]')})`;
-   await this.clickElement(editor);const session=await this.session();
-   for(const type of ['keyDown','keyUp'])await this.pipe.call('Input.dispatchKeyEvent',{type,key:'a',modifiers:2,windowsVirtualKeyCode:65},session);
-   await this.pipe.call('Input.insertText',{text},session);
-   if(!await this.evaluate(`(${editor}?.innerText||'').replace(/\\s+/g,'')===${JSON.stringify(text.replace(/\s+/g,''))}`))throw new FishError('TIEBA_WEB_CONTENT_NOT_VERIFIED');
+   await this.fillEditor(editor,text);
   }
   if(request.imagePaths?.length)await this.attachThreadImages(`document.querySelector('#publish ${contentSelector} .ql-editor[contenteditable=true]')`,request.imagePaths);
   return {prepared:true,transport:'official_web',action:'thread',forumId:request.fields.fid,ready:!this.webGate?.outcome};
+ }
+ private async fillEditor(editor:string,text:string){
+  await this.clickElement(editor);
+  const session=await this.session();
+  for(const type of ['keyDown','keyUp'])await this.pipe.call('Input.dispatchKeyEvent',{type,key:'a',modifiers:2,windowsVirtualKeyCode:65},session);
+  if(text)await this.pipe.call('Input.insertText',{text},session);
+  else for(const type of ['keyDown','keyUp'])await this.pipe.call('Input.dispatchKeyEvent',{type,key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8},session);
+  const matches=await this.evaluate(`(()=>{const e=${editor};return !!e&&(e.innerText||'').replace(/\\s+/g,'')===${JSON.stringify(text.replace(/\s+/g,''))};})()`);
+  if(!matches)throw new FishError('TIEBA_WEB_CONTENT_NOT_VERIFIED');
  }
  private async attachReplyImages(editor:string,files:string[]){
   this.prepareStep='upload_reply_images';

@@ -39,6 +39,10 @@
 - `video_prepare` 接受 `bvid`、`page?`、`forceReprocess?`。按单个分 P 计时，默认与最高上限均为 4 小时，可在 WebUI 调低。观影包同步后会显示就绪，后台备片失败的详细回执会进入肥鱼下一次探索的上下文，也可用 `video_prepare_status({jobId})` 查看。
 - `video_watch_next({bvid,page?,mode?,jumpToSec?})` 仅返回当前一幕或一句，并保存断点。`video_inspect_frame({bvid,page?,frameId,question?})` 查看指定帧的细节。
 
+肥鱼完整看过某分 P 的文字观影包后，后台会用有时间戳的台词和画面抽样提炼观影收获。旧断点只记录播放位置，消化所需的逐段覆盖从启用本功能起累计。跳转略过的段落需要补看，重新备片生成的新版本独立累计覆盖。进程重启后只处理新看完的版本。每日按香港日期最多自动消化 3 个观影包，使用共享人民币额度。值得记录的收获可用 `search_memory({query:"关键词",kind:"video"})` 回查，适合公开的独立感想可附原视频链接写进好奇心日志。
+
+在主人 QQ 私聊与自主探索中，`video_watch_next` 实际返回片段里的转写和屏幕文字经清洗进入公域语料观察，供已有提梗流程选用。备片本身只保存观影材料。
+
 工作台鉴权和 Tailnet 规则与现有 B 站面板一致。读取入口是 `GET /api/bilibili/videos`、`GET /api/bilibili/video-timeline` 与 `GET /api/bilibili/video-settings`。写入入口是 `POST /api/bilibili/video-follow`、`POST /api/bilibili/video-prepare`、`POST /api/bilibili/video-job` 和 `POST /api/bilibili/video-settings`。
 
 部署更新后需重启 `deepseekfish-windows-workspace`、`deepseekfish-qq`、`deepseekfish-web` 和 `deepseekfish-tailnet`。继续使用既有 Worker 凭证和 SQLite。

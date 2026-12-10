@@ -31,7 +31,9 @@ const DEFAULT_ERROR_HINTS: Record<string,string>={
   CODEX_NATIVE_GIF_NOT_ENABLED:'当前未启用原生 GIF 生图；需要静态图请去掉动图要求，需要动效请改用 generate_video。',
   TOOL_RESULT_NOT_FOUND:'未找到该 resultId，只能继续读取本轮工具返回的真实 resultId，不能传 call_id 或历史轮次 ID。',
   QQ_MEDIA_NOT_AVAILABLE:'当前会话找不到该已收藏表情/媒体 ID，请先用 find_memes 或 list_images 查询真实可用 ID。',
+  QQ_MEME_SAME_TURN_ECHO:'这是对方本轮刚发来的图，不要原样复读回去。想回表情请先用 find_memes 从收藏里挑一张能接梗的其他表情包，或者直接用文字/颜文字回复。',
   IMAGE_REFERENCE_NOT_AVAILABLE:'该图片 ID 在当前图库不可用，请先用 list_images 核对有效 ID。',
+  MEMORY_REFERENCE_NOT_FOUND:'当前会话范围内没有可读的对应记录。请先用 search_memory 找到实际记录 ID；保存小记时也可省略 references。',
   INVALID_TOOL_ARGS:'工具参数缺失必填项、包含未定义字段或类型不符，请按该工具参数说明重新填写。',
   INVALID_TOOL_JSON:'工具参数必须是完整的 JSON 对象，请补全引号、括号和字段后再调用。',
   TIEBA_THREAD_ID_REQUIRED:'该贴吧链接缺少有效的帖子 ID（/p/<数字>），请传入完整帖子或楼层链接。',
@@ -47,7 +49,7 @@ export function withToolErrorHints(value:unknown):any{
   const receipt=value as Record<string,any>;
   let out=receipt;
   if(typeof receipt.error==='string'&&Object.hasOwn(DEFAULT_ERROR_HINTS,receipt.error)&&
-     !receipt.reason&&!receipt.hint&&!receipt.issue?.reason){
+     !receipt.hint&&!receipt.issue?.reason&&(!receipt.reason||receipt.error==='MEMORY_REFERENCE_NOT_FOUND')){
     out={...out,hint:DEFAULT_ERROR_HINTS[receipt.error]};
   }
   for(const key of ['images','unavailable']){

@@ -1,6 +1,7 @@
 import {FishError} from '../types.js';
 import {devFunctions,devPolicies} from './dev-protocol.js';
 import {videoFunctions,videoPolicies} from './video-protocol.js';
+import {singFunctions,singPolicies} from './sing-protocol.js';
 import {expectFields,object,workspacePath,type FunctionPolicy,type JsonObject} from './validation.js';
 export {expectFields,jobIdPattern,object,workspacePath,type FunctionPolicy,type JsonObject} from './validation.js';
 
@@ -8,7 +9,7 @@ export const workspaceReadLimit=256*1024;
 export const workspaceCompletionLimit=2*1024*1024;
 export const workspacePageSize=7000;
 export const ownerPattern=/^[1-9][0-9]{0,19}$/;
-export const qqFunctions=['demo.echo','workspace.fs',...videoFunctions] as const;
+export const qqFunctions=['demo.echo','workspace.fs',...videoFunctions,...singFunctions] as const;
 export const functionNames=[...qqFunctions,...devFunctions] as const;
 export type FunctionName=(typeof functionNames)[number];
 
@@ -84,6 +85,7 @@ function workspaceResult(args:WorkspaceArgs,result:unknown):JsonObject{
 
 export const functionPolicies:Record<FunctionName,FunctionPolicy>={
  ...videoPolicies,
+ ...singPolicies,
  ...devPolicies,
  'demo.echo':{
   args(input){

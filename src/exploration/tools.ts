@@ -1,6 +1,8 @@
 import {Corpus} from '../memory/corpus.js';
-import {externalPeopleTool,type ExternalPeople} from '../memory/external-people.js';
-import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,validateToolArguments,readCuriosityTool,listConversationsTool} from '../agent/shared-tools.js';
+import {externalPeopleTool,updateExternalPersonProfileTool,type ExternalPeople} from '../memory/external-people.js';
+import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,validateToolArguments,readCuriosityTool,listConversationsTool,recordExperienceTool} from '../agent/shared-tools.js';
+import {selfExperienceSettings} from '../memory/self-experiences.js';
+import type {SelfExperienceWorker} from '../memory/self-experience-worker.js';
 import {sendFailure,toolArgumentError,toolFailure} from '../agent/tool-feedback.js';
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -37,6 +39,10 @@ import {ExplorationState,type ExplorationRun} from './state.js';
 import {errorDiagnostic} from '../diagnostics.js';
 import {INNER_VOICE_HINT,OUTBOUND_VOICE_HINT} from '../character.js';
 import {bilibiliVideoTools,videoToolsAllowed,type VideoToolAccess} from '../bilibili/video-tools.js';
+import {singingAllowed,singingTools,type SingingAccess} from '../singing/tools.js';
+import type {SingingService} from '../singing/service.js';
+import type {AskGptService} from '../ask-gpt/service.js';
+import {askGptTools} from '../ask-gpt/tools.js';
 import type {BilibiliVideoService} from '../bilibili/video-service.js';
 import {workspaceAllowed,workspaceTools,type WorkspaceAccess,type WorkspaceToolAccess} from '../windows-workspace/tools.js';
 import {nurseryAllowed,nurseryTools} from '../nursery/tools.js';
@@ -65,6 +71,9 @@ export interface ExplorationServices{
  publisher?:()=>Promise<QzonePublisher>;browse?:typeof browsePage;download?:typeof downloadWebImage;tieba?:TiebaAccountClient;poster?:PublicPoster;
  windowsWorkspace?:WorkspaceAccess;
  bilibiliVideos?:BilibiliVideoService;
+ singing?:SingingService;
+ askGpt?:AskGptService;
+ selfExperienceWorker?:SelfExperienceWorker;
  nursery?:NurseryClient;nurseryOwner?:()=>string|undefined;
  readRun:(id:string|undefined,offset:number,query?:string)=>unknown;
 }
@@ -74,6 +83,7 @@ export class ExplorationTools{
  private shared:SharedTools;
  private readonly workspace?:WorkspaceToolAccess;
  private readonly video?:VideoToolAccess;
+ private readonly singing?:SingingAccess;
  private tiebaCapabilities:ModelTool[]=[];
  private identity:{speaker:string;self?:string};
  private toolsLoaded=false;
@@ -88,11 +98,14 @@ export class ExplorationTools{
   this.identity={speaker:run.owner};
   this.workspace=s.windowsWorkspace&&{...s.windowsWorkspace,channel:run.trigger==='activity_chain'?'activity_chain':'exploration'};
   this.video=this.workspace&&s.bilibiliVideos?{service:s.bilibiliVideos,workspace:this.workspace}:undefined;
+  this.singing=this.workspace&&s.singing?{service:s.singing,workspace:this.workspace}:undefined;
   this.shared=new SharedTools({
-   root:s.root,store:s.state.store,memory:this.memory,context,signal,account:s.tieba,cfg:s.cfg,workspace:this.workspace,video:this.video,
+   root:s.root,store:s.state.store,memory:this.memory,context,signal,account:s.tieba,cfg:s.cfg,workspace:this.workspace,video:this.video,singing:this.singing,
+   askGpt:s.askGpt,askExploration:true,
    nursery:s.nursery,nurseryOwner:s.nurseryOwner??(()=>boundDevelopmentOwner(s.root)),nurseryChannel:run.trigger==='activity_chain'?'activity_chain':'exploration',
    search:s.search,searchEnabled:()=>s.cfg().search,searchActor:'exploration',browse:s.browse,download:s.download,
-   externalPeople:s.externalPeople,media:s.media,library:s.library,people:s.people,forwards:s.forwards,qzone:s.qzone,identity:this.identity,
+   externalPeople:s.externalPeople,externalPeopleOwner:()=>s.state.settings().owner,media:s.media,library:s.library,people:s.people,forwards:s.forwards,qzone:s.qzone,identity:this.identity,
+   experienceOwner:()=>s.state.settings().owner,experienceChannel:'tieba',
    corpusContext:{platform:'tieba',conversation:'tieba',contextId:run.id,accounts:[run.owner]},
    memoryOrigin:(run.trigger==='activity_chain'?'chain:':'run:')+run.id,
    allowedRecall:conversation=>s.cfg().groups.includes(conversation),
@@ -124,6 +137,8 @@ export class ExplorationTools{
  private message(key=''):Message{return {id:'explore:'+this.run.id+':'+createHash('sha256').update(key).digest('hex').slice(0,20),group:'private:'+this.run.owner,user:this.run.owner,text:'自主探索',at:Date.now(),mentioned:false,event:'ordinary'};}
  available(){
   const s=this.s,settings=s.state.settings(),recall=structuredClone(recallTools[0]);
+  const peopleTools=s.externalPeople&&settings.owner===this.run.owner?[externalPeopleTool,updateExternalPersonProfileTool]:[];
+  const experienceTools=settings.owner===this.run.owner&&selfExperienceSettings(s.state.store).enabled?[recordExperienceTool]:[];
   if(s.cfg().groupChatSearch)(recall.function.parameters.properties as any).conversation={type:'string',description:'默认主人私聊；可填list_conversations列出的授权群ID'};
   const chat=qqChatTools(!!s.people,settings.allowImages&&!!s.images&&s.cfg().images,!!s.qzone,'background').filter(t=>t.function.name!=='reply').map(t=>{
     const copy=structuredClone(t);delete (copy.function.parameters.properties as any)?.remark;
@@ -131,12 +146,13 @@ export class ExplorationTools{
   });
   const tieba=this.tiebaPostingAllowed?[...this.tiebaCapabilities,reportTiebaConflictTool]:
    this.tiebaCapabilities.filter(t=>readOnlyTiebaTools.has(t.function.name));
-  return [...extraTools.filter(t=>t.function.name!=='read_curiosity'||s.cfg().curiosityPublicSearch).filter(t=>t.function.name!=='list_conversations'||s.cfg().groupChatSearch),recall,...(s.externalPeople?[externalPeopleTool]:[]),...contextTools,...knowledgeTools,...new Corpus(s.state.store).tools({platform:'tieba',conversation:'tieba',contextId:this.run.id}),...(s.cfg().search?[...tieba,...webTools,...browseTools]:[]),...chat,
+  return [...extraTools.filter(t=>t.function.name!=='read_curiosity'||s.cfg().curiosityPublicSearch).filter(t=>t.function.name!=='list_conversations'||s.cfg().groupChatSearch),recall,...peopleTools,...experienceTools,...contextTools,...knowledgeTools,...new Corpus(s.state.store).tools({platform:'tieba',conversation:'tieba',contextId:this.run.id}),...(s.cfg().search?[...tieba,...webTools,...browseTools]:[]),...chat,
     activityChainStatusTool,...memoryIndexTools,...imageLibraryTools(),...(s.transport.attachment?fileTools():[]),
     ...(nurseryAllowed(s.cfg(),s.nurseryOwner?s.nurseryOwner():boundDevelopmentOwner(s.root),this.message())?nurseryTools(this.run.trigger==='activity_chain'?'activity_chain':'exploration'):[]),
     ...mediaTools([]),...(s.forwards?forwardTools:[]),...(settings.allowPublicPosts&&s.publisher?[tool('publish_qzone','在你自己的QQ空间公开发布图文；与私聊不同，内容会公开。',{text:outboundText,imageId:string},['text','imageId'])]:[]),
     ...(workspaceAllowed(s.cfg(),this.workspace,{user:this.run.owner,group:'private:'+this.run.owner})?workspaceTools:[]),
-    ...(videoToolsAllowed(s.cfg(),this.video,this.message())?bilibiliVideoTools:[])];
+    ...(videoToolsAllowed(s.cfg(),this.video,this.message())?bilibiliVideoTools:[]),
+    ...(singingAllowed(s.cfg(),this.singing,this.message())?singingTools:[]),...(s.askGpt?.allowed('exploration')?askGptTools:[])];
  }
  /** Persist the uncertain state at dispatch. Local preparation has no external effect. */
  private async effect(kind:string,payload:unknown,operation:(dispatch:()=>void,received:(result:any)=>void)=>Promise<any>){

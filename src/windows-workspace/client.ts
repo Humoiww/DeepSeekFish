@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {request} from 'node:http';
 import {FishError} from '../types.js';
 import {waitsForInteractiveVideoReceipt,type VideoFunction} from './video-protocol.js';
+import type {SingFunction} from './sing-protocol.js';
 import {object,type JsonObject,type WorkspaceSubmission} from './protocol.js';
 
 export interface WorkspaceClient{
@@ -15,7 +16,11 @@ export interface WindowsVideoClient{
  videoSubmit(owner:string,requestKey:string,name:VideoFunction,args:JsonObject,signal:AbortSignal):Promise<JsonObject>;
  videoStatus(owner:string,jobId:string,signal:AbortSignal):Promise<JsonObject>;
 }
-export class WindowsWorkspaceClient implements WorkspaceClient,WindowsVideoClient{
+export interface WindowsSingClient{
+ singSubmit(owner:string,requestKey:string,name:SingFunction,args:JsonObject,signal:AbortSignal):Promise<JsonObject>;
+ singStatus(owner:string,jobId:string,signal:AbortSignal):Promise<JsonObject>;
+}
+export class WindowsWorkspaceClient implements WorkspaceClient,WindowsVideoClient,WindowsSingClient{
  constructor(private readonly socketPath:string){}
  private call(route:string,input:JsonObject|undefined,signal:AbortSignal,limit=128*1024,timeoutMs=3000):Promise<JsonObject>{
   signal.throwIfAborted();
@@ -69,6 +74,13 @@ export class WindowsWorkspaceClient implements WorkspaceClient,WindowsVideoClien
  }
  videoStatus(owner:string,jobId:string,signal:AbortSignal){
   return this.call('/v1/video-status',{owner,jobId},signal,256*1024);
+ }
+ singSubmit(owner:string,requestKey:string,name:SingFunction,args:JsonObject,signal:AbortSignal){
+  const requestId=createHash('sha256').update(requestKey).digest('hex');
+  return this.call('/v1/sing-submit',{owner,requestId,function:name,args},signal,name==='sing.audio_chunk'?256*1024:128*1024);
+ }
+ singStatus(owner:string,jobId:string,signal:AbortSignal){
+  return this.call('/v1/sing-status',{owner,jobId},signal,256*1024);
  }
 
 }

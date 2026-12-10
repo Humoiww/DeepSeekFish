@@ -46,6 +46,10 @@
     check_tieba_publication:'复查贴吧发言',send_file:'发送文件',request_development:'交给 Neon小猫处理',activity_chain_start:'建立连续任务链',
     get_person:'读取 QQ 资料',get_qzone:'访问 QQ 空间',read_qq_quote:'查看 QQ 引用',download_qq_attachment:'下载 QQ 附件',view_qq_attachment:'查看 QQ 附件',
     activity_chain_status:'查询自己的任务链',video_watch_next:'观看视频',video_inspect_frame:'查看视频画面细节',
+    sing_original:'生成原唱',sing_cover:'生成翻唱',sing_status:'查询唱歌进度',send_song:'发送歌曲',
+    save_video_memory:'保存观影收获',skip_video_memory:'跳过观影整理',
+    finish_knowledge_organize:'完成知识库整理',
+    ask_gpt:'向 GPT 查证源码',search_tech_notes:'查技术笔记',save_tech_note:'保存技术笔记',
     record_video_reactions:'记录观影感想'};
   const textValue=value=>typeof value==='string'?value.trim():'';
   const watchedVideo=event=>event.type==='tool'&&event.name==='video_watch_next'&&event.result?.ok===true;

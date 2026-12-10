@@ -79,15 +79,19 @@ export class PromptNumberGuard{
   const known=!!this.store.db.prepare('SELECT 1 FROM exploration_public_links WHERE url=?').get(key);
   this.linkMatches.set(key,known);return known;
  }
+ private publicLinkLength(raw:string){
+  if(this.knownLink(raw))return raw.length;
+  const clean=raw.replace(/[)\].,!?;]+$/,'');
+  return clean!==raw&&this.knownLink(clean)?clean.length:0;
+ }
  private matches(value:unknown):boolean{
   if(typeof value==='number')return this.numberIn(String(value));
   if(typeof value==='string'){
    if(!this.numberIn(value))return false;
    const text=value.replace(webLink,raw=>{
     if(!this.numberIn(raw))return raw;
-    if(this.knownLink(raw))return ' ';
-    const clean=raw.replace(/[)\].,!?;]+$/,'');
-    return clean!==raw&&this.knownLink(clean)?' '+raw.slice(clean.length):raw;
+    const length=this.publicLinkLength(raw);
+    return length?' '+raw.slice(length):raw;
    });
    return this.numberIn(text);
   }
@@ -99,6 +103,43 @@ export class PromptNumberGuard{
  }
  text(output:string){
   if(this.enabled&&this.matches(output))this.block('text');
+ }
+ private hideNumbers(text:string){
+  if(!this.numberIn(text))return text;
+  let normalized='';
+  const starts:number[]=[],ends:number[]=[];
+  // Map normalized digits back to the original text, including URL-encoded characters.
+  for(const token of text.matchAll(/(?:%[0-9a-f]{2})+|./gisu)){
+   const raw=token[0];
+   let start=token.index!,plain=raw,encoded=false;
+   if(raw.startsWith('%')&&raw.length>=3){
+    try{plain=decodeURIComponent(raw);encoded=true;}catch{/* Leave malformed encoding unchanged. */}
+   }
+   for(const char of plain){
+    const end=start+(encoded?Buffer.byteLength(char)*3:char.length),canonical=char.normalize('NFKC');
+    normalized+=canonical;
+    for(let i=0;i<canonical.length;i++){starts.push(start);ends.push(end);}
+    start=end;
+   }
+  }
+  let result='',cursor=0;
+  for(const match of normalized.matchAll(longDigits)){
+   if(!this.has(match[0]))continue;
+   const start=starts[match.index!],end=ends[match.index!+match[0].length-1];
+   if(start>=cursor)result+=text.slice(cursor,start)+'[已隐藏]';
+   cursor=Math.max(cursor,end);
+  }
+  return result+text.slice(cursor);
+ }
+ hideText(text:string){
+  if(!this.enabled||!this.numberIn(text))return text;
+  let result='',cursor=0;
+  for(const match of text.matchAll(webLink)){
+   const raw=match[0],at=match.index!,length=this.numberIn(raw)?this.publicLinkLength(raw):raw.length;
+   result+=this.hideNumbers(text.slice(cursor,at))+raw.slice(0,length)+this.hideNumbers(raw.slice(length));
+   cursor=at+raw.length;
+  }
+  return result+this.hideNumbers(text.slice(cursor));
  }
  publication(name:string,args:unknown){
   if(!this.enabled||!Object.hasOwn(publicationFields,name)||!args||typeof args!=='object'||Array.isArray(args))return;

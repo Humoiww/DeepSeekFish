@@ -12,6 +12,25 @@
 
 Windows Worker 固定使用 InkFishWorkspace 根目录，校验真实路径及链接边界。移动不覆盖目标，删除仅处理文件或空目录。VPS 保存待执行的文本参数和回执，工具实际读到的分页内容仍受项目私有活动记录规则管理。
 
+## 唱歌
+
+绑定的主人私聊和自主探索可调用以下工具。生成任务异步处理，默认同步完成后发到提交任务的主人私聊。成功发送后，聊天记录会保留歌名、短号、时长和投递方式。
+
+| 工具 | 参数 |
+| --- | --- |
+| `sing_original` | 必填 `title`、`lyrics`。可选 `style`、`durationSec`、`engine`、`refAudioPath`、`seed`、`autoSend` |
+| `sing_cover` | 必填 `title`，在 `sourceSongId` 和 `sourceAudioPath` 中选一个。可选 `refAudioPath`、`engine`、`lyrics`、`pitchShift`、`separateVocals`、`autoSend` |
+| `sing_status` | 可选 `songId`。支持 S 短号和 UUID，省略时列出近期任务 |
+| `send_song` | 必填 `songId`。可选 `delivery`，值为 `auto`、`voice` 或 `file` |
+
+Windows Worker v12-singing 通过现有领取、心跳和回执接口执行 `sing.generate` 和 `sing.audio_chunk`。QQ Unix Socket 使用 `/v1/sing-submit` 和 `/v1/sing-status`。生成任务租约过期后保留原回执通道。音频分片可重新领取，每片最多 65,536 字节。VPS 校验完整 MP3 的字节数和 SHA-256 后保存，单曲上限 20 MiB。
+
+`autoSend` 默认开启。准备拿原唱继续翻唱时，可以传 `autoSend:false`，待 `ready` 后按需调用 `send_song`。已有歌曲可继续手动发送。
+
+单曲进度查询发现任务进入 `syncing` 后立即拉取分片，与后台轮询复用同一次同步。同一回合对同一首待处理歌只查一次，S 短号和 UUID 共用次数。总览里的歌全在处理中时，同一回合也只查一次。
+
+自动发送和 `send_song` 默认探测 NapCat 的语音条能力。支持时尝试语音条，能力不可用或语音明确被拒绝时发 MP3 文件。手动指定 `voice` 或 `file` 时只使用所选方式。发送成功或回执未确认的自动投递可通过 `sing_status` 查询，再调 `send_song` 会返回已有回执。超时和不明确的回执记为 `unconfirmed`。
+
 ## Windows Worker 协议
 
 只访问配置的 Tailscale 地址，携带 `Authorization: Bearer <生产 Worker Token>`。服务同时核对 TCP 对端地址。Worker 的凭证不传给肥鱼。生产内网地址和端口由 `bridge.conf` 指定。

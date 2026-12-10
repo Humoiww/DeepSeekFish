@@ -1,5 +1,5 @@
 import {FishError} from '../types.js';
-import type {TiebaReply} from './replies.js';
+import {cleanTiebaEmoticons,type TiebaReply} from './replies.js';
 
 export const MENTIONS_URL='https://tiebac.baidu.com/c/u/feed/atme';
 export type TiebaMention=TiebaReply&{threadTitle:string;isThread:boolean};
@@ -25,7 +25,8 @@ export function mentionPage(body:Buffer,page:number){
   const threadUrl='https://tieba.baidu.com/p/'+threadId;
   const url=isThread||isFloor?threadUrl:threadUrl+'?pid='+postId+'#'+postId;
   mentions.push({id:eventId,threadId,threadTitle:text(row.title??row.thread_title,250),parentPostId:null,replyToPostId:id(row.quote_pid)||null,isThread,isFloor,time,
-   forum:text(row.fname,100),author:{id:uid,name:text(row.replyer.name_show,100)||text(row.replyer.name,100)},text:text(row.content,1000),url,
+   forum:text(row.fname,100),author:{id:uid,name:text(row.replyer.name_show,100)||text(row.replyer.name,100)},
+   text:typeof row.content==='string'?text(cleanTiebaEmoticons(row.content),1000):'',url,
    ...(isFloor?{targetStatus:'unresolved'}:{replyTarget:url})});
  }
  if(data.at_list.length&&!mentions.length)throw new FishError('TIEBA_MENTIONS_FORMAT_CHANGED');

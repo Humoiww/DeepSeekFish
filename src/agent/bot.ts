@@ -1,14 +1,15 @@
 import {Corpus} from '../memory/corpus.js';
+import {recallExperiences,selfExperienceSettings} from '../memory/self-experiences.js';
 import { qqSpeakerLabel,type QQSpeakers } from '../qq/speaker.js';
 import {receivedAttachmentTools,type QQAttachments} from '../qq/received-attachments.js';
 import {QQVideoRenderer} from '../qq/video-render.js';
 import {videoPlan,videoTool} from '../qq/video-plan.js';
 import {findVideoFile,generatedVideoId,QQFileLibrary} from '../qq/file-library.js';
-import { externalPeopleTool,type ExternalPeople } from '../memory/external-people.js';
+import { externalPeopleTool,updateExternalPersonProfileTool,type ExternalPeople } from '../memory/external-people.js';
 import type { Affect } from '../affect.js';
 import {clockPrompt,modelTimeJson} from '../time.js';
 import {ProviderError} from '../diagnostics.js';
-import {toolFailure,toolArgs,toolArgumentError,sendFailure,UnreadFeedback,actionState} from '../agent/tool-feedback.js';
+import {toolFailure,toolArgs,toolArgumentError,sendFailure,UnreadFeedback,actionState,withToolErrorHints} from '../agent/tool-feedback.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -22,7 +23,7 @@ import {diagnosticSafe,errorDiagnostic} from '../diagnostics.js';
 import { FishError, codeOf, type Message, type Transport,type ChatMessage,type ModelResult } from '../types.js';
 import { Tasks, type Task } from '../codex/tasks.js';
 import type { SearchService } from '../search/provider.js';
-import { knowledgeTools,updateKnowledge } from '../memory/knowledge.js';
+import { holdKnowledgeIds,knowledgeTools,scheduleKnowledgeRenumber,updateKnowledge } from '../memory/knowledge.js';
 import { webTools,browseTools } from '../search/tools.js';
 import { makeDir, safePath, writeActivityLogAtomic } from '../paths.js';
 import { verifyPng, type ImageProvider } from '../image/provider.js';
@@ -41,16 +42,21 @@ import { QzoneMemory } from '../memory/qzone.js';
 import {assistantDialogueNotes} from './context.js';
 import { hasToolMarkup } from './tool-protocol.js';
 import {isPromptNumberBlocked,PromptNumberGuard,privateQQNumbers} from './prompt-numbers.js';
-import { QQMedia,mediaTools,updateImageMemoryTool } from '../qq/media.js';
+import { QQMedia,mediaTools,presentForwardEmoticons,updateImageMemoryTool } from '../qq/media.js';
+import {cleanTiebaEmoticons} from '../tieba/replies.js';
 import { ForwardRecords,forwardTools,readQQQuoteTool,requestsForwardAnnotation,requestsQuoteContext } from '../qq/forward.js';
 
 import {sendLibraryImage,sendCatalogFile} from '../qq/file-delivery.js';
 import { qqContextPrompt } from '../prompts.js';
 import {boundDevelopmentOwner,developmentHandoff,developmentIntent,developmentMessages,developmentStatus,developmentStatusTool,developmentTool} from '../development/intake.js';
-import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,readCuriosityTool,listConversationsTool,validateToolArguments} from './shared-tools.js';
+import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,readCuriosityTool,listConversationsTool,recordExperienceTool,validateToolArguments} from './shared-tools.js';
 import {workspaceAllowed,workspaceTools,type WorkspaceAccess,type WorkspaceToolAccess} from '../windows-workspace/tools.js';
 import {bilibiliAllowed,bilibiliModelTools} from '../bilibili/tools.js';
 import {bilibiliVideoTools,videoToolsAllowed} from '../bilibili/video-tools.js';
+import {singingAllowed,singingTools} from '../singing/tools.js';
+import type {SingingService} from '../singing/service.js';
+import {qqAskChannel,type AskGptService} from '../ask-gpt/service.js';
+import {askGptTools} from '../ask-gpt/tools.js';
 import type {BilibiliVideoService} from '../bilibili/video-service.js';
 import {nurseryAllowed,nurseryModelTools,isNurseryTool} from '../nursery/tools.js';
 import {NurseryClient,redactNurserySecrets,hasNurseryToken} from '../nursery/client.js';
@@ -70,6 +76,8 @@ export class Bot {
   activityChains?:ActivityChains;
   windowsWorkspace?:WorkspaceAccess;
   bilibiliVideos?:BilibiliVideoService;
+  singing?:SingingService;
+  askGpt?:AskGptService;
   nursery?:NurseryClient;
   constructor(private root:string,private cfg:()=>Config,public store:Store,public ledger:Ledger,
     private model:BudgetedModel,public tasks:Tasks,private search:SearchService,private image:ImageProvider,public transport:Transport,private people?:PersonMemory,private imageClient?:QQImageClient,private qzone?:QzoneMemory,private media?:QQMedia,private forwards?:ForwardRecords,private receivedAttachments?:QQAttachments,private affect?:Affect,private externalPeople?:{memory:ExternalPeople;owner:()=>string}){
@@ -178,6 +186,10 @@ export class Bot {
       if(last.group!=='private:'+last.user)return;
       try{if(this.externalPeople?.owner()===last.user)return this.externalPeople.memory;}catch{/* Other chat tools remain available. */}
     };
+    const experienceOwner=()=>this.externalPeople?.owner();
+    const isOwnerPrivate=()=>last.group==='private:'+last.user&&experienceOwner()===last.user;
+    let editedKnowledgeVersion:number|undefined;
+    const releaseKnowledge=holdKnowledgeIds(this.root);
     try{
       const directCards=batch.filter(m=>m.forwards?.length);
       const quoteId=last.quotedMessageId??(directCards.length===1?directCards[0].id:undefined);
@@ -189,6 +201,15 @@ export class Bot {
       }
       const incoming=this.media?await this.media.ingest(batch,this.controller.signal):[];
       const mediaIds=[...new Set(incoming.flatMap(m=>m.id?[m.id]:[]))];
+      const incomingMediaIds=new Set(mediaIds);
+      const recordIncomingImage=(item:ReturnType<QQMedia['describe']>)=>{
+        const source=incoming.find(m=>m.id===item.id);
+        const owner=source&&batch.find(m=>m.id===source.messageId);
+        if(!owner)return;
+        this.memory.record({id:'media:'+owner.id+':'+item.id,conversation:last.group,actor:owner.user,sender:owner.sender,role:'user',
+          text:JSON.stringify({imageId:item.id,description:item.description,animated:item.animated,meme:item.meme,tags:item.tags}),
+          at:owner.at,source:'qq-image-observation'});
+      };
       const PERSONA=personalityPrompt(this.root),SYSTEM=qqContextPrompt(this.root);
       let mood='';try{mood=this.affect?.expression()??'';}catch{/* The base persona is still available. */}
       const personaMessage:ChatMessage={role:'system',content:PERSONA};
@@ -230,6 +251,7 @@ export class Bot {
         previousFeedback.previousToolErrors.filter(row=>!['request_development','development_status','ask_development'].includes(row.tool));
       const workspace:WorkspaceToolAccess|undefined=this.windowsWorkspace&&{...this.windowsWorkspace,channel:'qq'};
       const video=workspace&&this.bilibiliVideos?{service:this.bilibiliVideos,workspace}:undefined;
+      const singing=workspace&&this.singing?{service:this.singing,workspace}:undefined;
       const videoAllowed=videoToolsAllowed(c,video,last),developmentOwner=boundDevelopmentOwner(this.root);
       const videoSettings=videoAllowed&&developmentOwner===last.user?video?.service.data.settings():undefined;
       const bilibili=videoSettings?.enabled?video?.service.data.watchOverview(last.user,videoSettings.maxActiveWatchingInPrompt):undefined;
@@ -260,7 +282,7 @@ export class Bot {
       const library=new QQImageLibrary(this.root,this.store);
       const shared=new SharedTools({
         root:this.root,store:this.store,memory:this.memory,context:turnContext,signal:this.controller.signal,
-        cfg:this.cfg,workspace,video,bilibiliOwner:()=>boundDevelopmentOwner(this.root),
+        cfg:this.cfg,workspace,video,singing,askGpt:this.askGpt,bilibiliOwner:()=>boundDevelopmentOwner(this.root),
         nursery:this.nursery,nurseryOwner:()=>boundDevelopmentOwner(this.root),nurseryChannel:'qq',
         nurseryProvidedToken:()=>providedNurseryToken,
         nurseryReceipt:async receipt=>{
@@ -273,11 +295,17 @@ export class Bot {
         },
         allowedRecall:conversation=>last.group==='private:'+last.user&&conversationAllowed(this.cfg(),last.group)&&this.cfg().groupChatSearch&&this.cfg().groups.includes(conversation),
         search:this.search,searchEnabled:()=>this.cfg().search,searchActor:last.user,
-        library,media:this.media,forwards:this.forwards,people:this.people,qzone:this.qzone,
-        identity,voices,externalPeople:externalPeople(),quotedMessageIds,corpusContext,memoryOrigin:'chat:'+last.id,guard:()=>this.controller.signal.throwIfAborted(),
-        view:(message,ids)=>this.imageClient!.view(message,ids,this.controller.signal),
+        library,media:this.media,excludeMemeIds:mediaIds,forwards:this.forwards,people:this.people,qzone:this.qzone,
+        identity,voices,externalPeople:externalPeople(),externalPeopleOwner:this.externalPeople?.owner,
+        experienceOwner,experienceChannel:'qq_private',
+        quotedMessageIds,corpusContext,memoryOrigin:'chat:'+last.id,guard:()=>this.controller.signal.throwIfAborted(),
+        view:(message,ids)=>{
+          if(!this.imageClient)throw toolArgumentError('imageId','当前会话的图片读取不可用，无法确认要收藏的图片。');
+          return this.imageClient.view(message,ids,this.controller.signal);
+        },
         collectOriginal:async(message,id)=>{
-          const selected=await this.imageClient!.view(message,[id],this.controller.signal);
+          if(!this.imageClient)throw toolArgumentError('imageId','当前会话的图片读取不可用，无法确认要收藏的图片。');
+          const selected=await this.imageClient.view(message,[id],this.controller.signal);
           const image=selected.images?.[0];
           if(image?.id!==id||typeof image.data!=='string')throw new FishError('IMAGE_REFERENCE_NOT_AVAILABLE');
           return Buffer.from(image.data,'base64');
@@ -298,7 +326,8 @@ export class Bot {
       tools.push(...corpus.tools(corpusContext));
       if(quotedMessageIds.length)tools.push(readQQQuoteTool);
       if(c.qqTransport==='onebot'&&last.group==='private:'+last.user)tools.push(sendQQMessage);
-      if(externalPeople())tools.push(externalPeopleTool);
+      if(externalPeople())tools.push(externalPeopleTool,updateExternalPersonProfileTool);
+      if(isOwnerPrivate()&&selfExperienceSettings(this.store).enabled)tools.push(recordExperienceTool);
       if(privateMemory)tools.push(...memoryIndexTools);
       if(privateMemory&&c.groupChatSearch)tools.push(listConversationsTool);
       if(c.curiosityPublicSearch)tools.push(readCuriosityTool);
@@ -310,9 +339,11 @@ export class Bot {
       }else if(this.activityChains&&ownerSources.length)tools.push(foregroundActivityChainStartTool);
       if(workspaceAllowed(c,workspace,last))tools.push(...workspaceTools);
       if(videoAllowed)tools.push(...bilibiliVideoTools);
+      if(singingAllowed(c,singing,last))tools.push(...singingTools);
+      if(this.askGpt?.allowed(qqAskChannel(c,last.group)))tools.push(...askGptTools);
       if(bilibiliAllowed(c,developmentOwner,last))tools.push(...bilibiliModelTools);
       if(nurseryAllowed(c,developmentOwner,last))tools.push(...nurseryModelTools);
-      const used=new Set<string>(),trace:any[]=[];let calls=0,imageRequested=false,memeSent=false;
+      const used=new Set<string>(),trace:any[]=[];let calls=0,imageRequested=false,memeSent=false,imageSent=false;
       let imageOutcome:Record<string,unknown>|undefined;const memeResults=new Map<string,Record<string,unknown>>();
       const visibleImages=new Set(mediaIds);
       const maxRounds=24,maxCalls=64;let repaired=false,protocolRepairs=0,emptyRetries=0;
@@ -331,7 +362,8 @@ export class Bot {
           const sendingAtClose=closing&&imageOutcome?.created&&imageOutcome.deliveryStatus==='not_attempted';
           const live=this.cfg();
           const liveTools=tools.filter(tool=>!['search_corpus','save_corpus_card'].includes(tool.function.name)||corpus.enabled(corpusContext)).filter(tool=>tool.function.name!=='read_curiosity'||live.curiosityPublicSearch)
-            .filter(tool=>tool.function.name!=='list_conversations'||live.groupChatSearch&&privateMemory&&conversationAllowed(live,last.group));
+            .filter(tool=>tool.function.name!=='list_conversations'||live.groupChatSearch&&privateMemory&&conversationAllowed(live,last.group))
+            .filter(tool=>tool.function.name!=='record_experience'||isOwnerPrivate()&&selfExperienceSettings(this.store).enabled);
           const offered=sendingAtClose?liveTools.filter(t=>t.function.name==='send_image'):closing?[{type:'function' as const,function:{name:'reply',description:'根据本轮已取得的内容回复并结束。',parameters:{type:'object',properties:{text:{type:'string',description:OUTBOUND_VOICE_HINT}},required:['text'],additionalProperties:false}}}]:liveTools;
           const options={tools:offered,requireTool:true,...(closing?{toolChoice:sendingAtClose?'send_image':'reply'}:{}),
             maxOutputTokens:devSources.length&&!closing?null:undefined,signal:this.controller.signal};
@@ -344,6 +376,17 @@ export class Bot {
           if(corpusReference&&corpus.enabled(corpusContext))roundContext.push({role:'system',content:corpusReference});
           const teaching=corpus.teachingHint(corpusContext,batch.map(m=>m.text).join(' ')+' '+messages.slice(-3).map(m=>typeof m.content==='string'?m.content:'').join(' '));
           if(teaching)roundContext.push({role:'system',content:teaching});
+          const experienceChannel=isOwnerPrivate()?'qq_private':!last.group.startsWith('private:')&&live.groups.includes(last.group)?'qq_group':undefined;
+          const owner=experienceChannel?experienceOwner():undefined;
+          if(owner&&experienceChannel&&live.enabled&&conversationAllowed(live,last.group)){
+            try{
+              const accounts=privateQQNumbers(live,owner,identity.self,last.user);
+              const remembered=recallExperiences(this.store,owner,question,{channel:experienceChannel,accounts,
+                privacy:new PromptNumberGuard(messages,this.store,true,accounts),includeEmptyGuidance:true});
+              if(remembered.lifeAnchor)roundContext.push({role:'system',content:remembered.lifeAnchor});
+              if((remembered.matched||remembered.lifeAnchor)&&remembered.formattedHint)roundContext.push({role:'system',content:remembered.formattedHint});
+            }catch(error){trace.push({round,phase:'self-experience-recall',diagnostic:errorDiagnostic(error)});}
+          }
           const roundMessages=[...roundContext,personaMessage];
           trace.push({round,progress,...(closing?{closing:true}:{}),contextInput:{...contextMetrics(roundMessages,offered),...compacted}});
           let completion:ModelResult,answerInput=roundMessages;
@@ -367,7 +410,7 @@ export class Bot {
             answerInput=repairMessages;
             completion=await traceModel(trace,saveTrace,modelPayload(this.cfg(),repairMessages,maxOutputTokens,options),round,onReservation=>this.model.complete(last.group,last.user,repairMessages,{...options,onReservation}),{repair:true,stage:'closing'});
           }
-          if(!completion.text.trim()&&!completion.tool_calls?.length&&!memeSent){
+          if(!completion.text.trim()&&!completion.tool_calls?.length&&!memeSent&&!imageSent){
             if(emptyRetries>=1)throw new FishError('DEEPSEEK_EMPTY_RESPONSE');
             emptyRetries++;
             trace.push({round,emptyResponseRetry:emptyRetries,finishReason:completion.finishReason});saveTrace();
@@ -395,7 +438,7 @@ export class Bot {
           const privacy=new PromptNumberGuard(answerInput,this.store,this.transport.status!=='mock',privateQQNumbers(this.cfg(),identity.self,last.user,last.group));
           if(!completion.tool_calls?.length){
             if(imageOutcome?.created&&imageOutcome.deliveryStatus==='not_attempted'){messages.push({role:'system',content:'成图 '+imageOutcome.catalogId+' 尚未发送，先调用send_image。'});continue;}
-            if(!completion.text.trim()){if(memeSent){traceState='completed';break;}throw new FishError('DEEPSEEK_EMPTY_RESPONSE');}
+            if(!completion.text.trim()){if(memeSent||imageSent){traceState='completed';break;}throw new FishError('DEEPSEEK_EMPTY_RESPONSE');}
             try{privacy.text(completion.text);}catch(e){
               if(!isPromptNumberBlocked(e))throw e;
               lastAction=numberRewriteFeedback(e,toolFailure(e,'reply'),completion.text);feedback.record('reply',lastAction);
@@ -485,6 +528,7 @@ export class Bot {
                   trace.push({tool:call.function.name,result});messages.push(turnContext.result(call.function.name,call.id,result,round));saveTrace();continue;
                 }
                 const memory=args.memory===undefined?undefined:updateKnowledge(this.root,args.memory);
+                if(memory?.ok)editedKnowledgeVersion=memory.version;
                 // An overlong/stale edit returns privately to the model before
                 // sending, so it can shorten/retry or reply without an edit.
                 if(memory&&!memory.ok)result={sent:false,memory};
@@ -499,14 +543,13 @@ export class Bot {
                 const unknown=Object.keys(args).find(key=>key!=='images');
                 if(unknown!==undefined)throw toolArgumentError(unknown,'remember_images 只接受 images 字段。');
                 const remembered=this.media.remember(last.group,args.images,mediaIds);result={images:remembered};classified=true;
-                for(const item of remembered){
-                  const source=incoming.find(m=>m.id===item.id)!,owner=batch.find(m=>m.id===source.messageId)!;
-                  this.memory.record({id:'media:'+owner.id+':'+item.id,conversation:last.group,actor:owner.user,sender:owner.sender,role:'user',text:JSON.stringify({imageId:item.id,description:item.description,animated:item.animated,meme:item.meme,tags:item.tags}),at:owner.at,source:'qq-image-observation'});
-                }
+                for(const item of remembered)recordIncomingImage(item);
               }else if(call.function.name==='collect_meme'){
-                if(!this.imageClient)throw toolArgumentError('imageId','当前会话的图片读取不可用，无法确认要收藏的图片。');
                 const collected=await shared.collectMemes(args,last,id=>visibleImages.has(id));
                 result=collected.result;
+                for(const item of collected.result.images??[collected.result]){
+                  if(item.saved&&incomingMediaIds.has(item.meme?.id)){recordIncomingImage(item.meme);classified=true;}
+                }
                 media=collected.parts??[];
                 viewedIds.push(...collected.viewedIds??[]);
               }else if(call.function.name==='send_meme'){
@@ -518,6 +561,12 @@ export class Bot {
                   try{
                     id=this.media.resolve(last.group,requestedId,true);
                     const prior=memeResults.get(id);if(prior){delivered.push({...prior,reused:true});continue;}
+                    if(incomingMediaIds.has(id)){
+                      const blocked=withToolErrorHints({id,sent:false,deliveryStatus:'not_attempted',retryScheduled:false,error:'QQ_MEME_SAME_TURN_ECHO'});
+                      memeResults.set(id,blocked);delivered.push(blocked);
+                      trace.push({tool:'send_meme',phase:'same_turn_echo_blocked',id,error:blocked.error});
+                      continue;
+                    }
                     outcome={...outcome,id};
                     const original=this.media.original(last.group,id);
                     if(!this.cfg().enabled||!conversationAllowed(this.cfg(),last.group))throw new FishError('QQ_DELIVERY_PAUSED');
@@ -545,6 +594,7 @@ export class Bot {
                 if(!this.cfg().enabled||!conversationAllowed(this.cfg(),last.group))throw new FishError('QQ_DELIVERY_PAUSED');
                 result=await sendLibraryImage(this.root,this.store,this.transport,this.imageClient,last,args.imageId,this.cfg().maxArtifactBytes,{signal:this.controller.signal,diagnostic:d=>{diagnostic=d;},guard:()=>{if(!this.cfg().enabled||!conversationAllowed(this.cfg(),last.group))throw new FishError('QQ_DELIVERY_PAUSED');}});
                 const outcome=result as Record<string,unknown>;
+                if(outcome.deliveryStatus==='confirmed')imageSent=true;
                 try{this.recordFile(last,outcome);}catch(e){outcome.recordError=toolFailure(e,'record_sent_image');diagnostic=errorDiagnostic(e);}
                 if(imageOutcome&&imageOutcome.catalogId===(outcome.catalogId??outcome.fileId))imageOutcome={...imageOutcome,...outcome,next:undefined};
               }else if(call.function.name==='generate_video'){
@@ -646,7 +696,8 @@ export class Bot {
                     }
                   },privacy);
                   if(!action)throw new FishError('TOOL_NOT_ALLOWED');
-                  result=action.result;
+                  result=call.function.name==='read_forward'?presentForwardEmoticons(action.result):action.result;
+                  if(call.function.name==='update_knowledge'&&action.result?.ok===true)editedKnowledgeVersion=action.result.version;
                   media=action.parts??[];
                   viewedIds.push(...action.viewedIds??[]);
                 }
@@ -688,7 +739,12 @@ export class Bot {
       }catch(e){if((e as any)?.diagnostic?.deliveryStatus)feedback.record('reply',toolFailure(e,'reply'));traceState=(e as any)?.diagnostic?.deliveryStatus==='unconfirmed'?'unconfirmed':'failed';trace.push({error:codeOf(e),phase:'turn',diagnostic:errorDiagnostic(e),at:Date.now()});throw e;}finally{finishedAt=Date.now();saveTrace();}
       this.gate.record(last.group);this.store.audit('speech',last.group,reason);
     }catch(e){this.store.audit('error',last.group,JSON.stringify(redactNurserySecrets(errorDiagnostic(e))));if(!spontaneous&&this.accepting&&this.cfg().enabled&&conversationAllowed(this.cfg(),last.group)&&!(e as any)?.diagnostic?.deliveryStatus)await this.send(last,e instanceof BudgetError?e.notice:'当前无法回答：'+codeOf(e));}
-    finally{if(lease)this.ledger.settle(lease);}
+    finally{
+      try{if(lease)this.ledger.settle(lease);}finally{
+        releaseKnowledge();
+        if(editedKnowledgeVersion!==undefined)void scheduleKnowledgeRenumber(this.root,editedKnowledgeVersion);
+      }
+    }
   }
   private async readQQQuote(conversation:string,messageId:string,voices:QQSpeakers,exclude:readonly string[]){
     const archive=this.memory.quotedMessage(conversation,messageId);
@@ -730,7 +786,7 @@ export class Bot {
       if(cachedCards.length||reading?.cards.length||!reading?.target){
         stage.stage='read_forward';
         const transcript=await this.forwards!.annotated(message.group,messageId,voices,this.controller.signal);
-        contents=transcript.text;
+        contents=cleanTiebaEmoticons(transcript.text);
         this.store.audit('qq-quote-context',message.group,JSON.stringify({...stage,cards:transcript.cards,entries:transcript.entries,unknownAuthors:transcript.unknown}));
       }else{
         const lines=({speakerLabel,text,textTruncated}:NonNullable<typeof reading.target>)=>

@@ -4,6 +4,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {FishError} from '../types.js';
 import {functionPolicies,object,readText,workspacePage,type FunctionName,type JsonObject,type Page} from './protocol.js';
 import {videoFunctions} from './video-protocol.js';
+import {singFunctions} from './sing-protocol.js';
 
 type Row={
  id:string;owner:string;request_key:string;function_name:FunctionName;args_json:string;result_json:string|null;
@@ -43,6 +44,8 @@ export class WorkspaceQueue{
    CREATE INDEX IF NOT EXISTS windows_jobs_claim
     ON windows_jobs(function_name,created_at) WHERE result_json IS NULL;
    CREATE INDEX IF NOT EXISTS windows_jobs_owner_recent ON windows_jobs(owner,created_at);
+   CREATE UNIQUE INDEX IF NOT EXISTS windows_jobs_song_id ON windows_jobs(json_extract(args_json,'$.songId'))
+    WHERE function_name='sing.generate';
   `);
   const columns=this.db.prepare('PRAGMA table_info(windows_jobs)').all();
   if(!columns.some(column=>column.name==='progress_json'))this.db.exec('ALTER TABLE windows_jobs ADD COLUMN progress_json TEXT');
@@ -63,6 +66,17 @@ export class WorkspaceQueue{
    }
    const prior=this.db.prepare('SELECT * FROM windows_jobs WHERE owner=? AND request_key=?').get(owner,requestKey) as Row|undefined;
    if(prior&&(prior.function_name!==name||prior.args_json!==argsJson||prior.page_json!==pageJson))throw new FishError('WINDOWS_WORKSPACE_REQUEST_CONFLICT');
+   if(!prior&&(name==='sing.audio_chunk'||name==='sing.generate'&&typeof args.sourceSongId==='string')){
+    const source=name==='sing.audio_chunk'?args.songId:args.sourceSongId;
+    if(!this.db.prepare(`SELECT 1 FROM windows_jobs WHERE function_name='sing.generate' AND owner=?
+     AND json_extract(args_json,'$.songId')=? AND json_extract(result_json,'$.ok')=1`).get(owner,String(source))){
+     throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
+    }
+   }
+   if(!prior&&name==='sing.generate'&&this.db.prepare(`SELECT 1 FROM windows_jobs
+    WHERE function_name='sing.generate' AND json_extract(args_json,'$.songId')=?`).get(String(args.songId))){
+    throw new FishError('WINDOWS_WORKSPACE_REQUEST_CONFLICT');
+   }
    const preparing=name==='video.prepare'&&!prior?this.db.prepare(`
     SELECT id FROM windows_jobs WHERE function_name='video.prepare' AND owner=? AND result_json IS NULL
     AND json_extract(args_json,'$.bvid')=? AND json_extract(args_json,'$.page')=? ORDER BY created_at LIMIT 1
@@ -177,8 +191,16 @@ export class WorkspaceQueue{
  }
 
  videoReceipt(owner:string,id:string,workerOnline:boolean){
+  return this.functionReceipt(owner,id,workerOnline,videoFunctions);
+ }
+
+ singReceipt(owner:string,id:string,workerOnline:boolean){
+  return this.functionReceipt(owner,id,workerOnline,singFunctions);
+ }
+
+ private functionReceipt(owner:string,id:string,workerOnline:boolean,functions:readonly FunctionName[]){
   const row=this.row(id);
-  if(!row||row.owner!==owner||!videoFunctions.some(name=>name===row.function_name)){
+  if(!row||row.owner!==owner||!functions.includes(row.function_name)){
    throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
   }
   const job={jobId:id,function:row.function_name,workerOnline,progress:row.progress_json?JSON.parse(row.progress_json):null};

@@ -25,6 +25,7 @@ OPTIONAL_SERVICES = (
     ('deepseekfish-windows-workspace.service', 'deepseekfish-windows-workspace.socket',
      'deepseekfish-windows-workspace-dev.socket'),
     ('deepseekfish-capture.service', 'deepseekfish-capture.socket'),
+    ('deepseekfish-ask-gpt.service', 'deepseekfish-ask-gpt.socket'),
 )
 QQ_PATH = 'deepseekfish-qq.path'
 TICKET = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as nextTurn,setTimeout as delay } from 'node:timers/promises';
 import { createApp } from './app.js';
 import { projectRoot, prepare, loadConfig, loadSecrets } from './config.js';
 import { safePath, writePrivate } from './paths.js';
@@ -76,7 +76,11 @@ async function main():Promise<void>{
       const result=action==='remember'?await daily.remember():await daily.run();
       // Do not print private memory contents in the service journal/terminal.
       print(action==='remember'?{ok:(result as any).ok,tokens:(result as any).tokens,limit:(result as any).limit,version:(result as any).version}:result);
-    }finally{qq?.stop();await app.bot.stop();app.store.close();}
+    }finally{
+      qq?.stop();await app.bot.stop();
+      // Let the completed review's unref'ed compaction run before this one-shot command exits.
+      await nextTurn();app.store.close();
+    }
   }else if(command==='daily-qzone'){
     const action=args[0]??'status';if(args.length>1||!['status','run','prepare','preview'].includes(action))throw new FishError('USAGE_DAILY_QZONE_STATUS_RUN_PREPARE_PREVIEW');
     const app=createApp(root,false);
@@ -125,7 +129,7 @@ async function main():Promise<void>{
     const data=await response.json();if(!response.ok)throw new FishError(data.error??'WEBUI_API_ERROR');print(data);
   }else if(command==='start'){
     const app=createApp(root,args.includes('--mock'));let closing=false;
-    const stop=()=>{if(closing)return;closing=true;void (async()=>{await Promise.all([app.exploration.stop(),app.activityChains?.stop(),app.curiositySummary.stop(),app.corpusExtract.stop()]);await app.bot.stop();server.close();await once(server,'close');clearInterval(prune);app.store.close();})();};
+    const stop=()=>{if(closing)return;closing=true;void (async()=>{await Promise.all([app.exploration.stop(),app.activityChains?.stop(),app.curiositySummary.stop(),app.corpusExtract.stop(),app.videoMemory.stop(),app.knowledgeOrganize.stop(),app.externalPeopleProfiles.stop(),app.singing?.stop()]);await app.bot.stop();server.close();await once(server,'close');clearInterval(prune);app.store.close();})();};
     const server=adminServer(app,stop);
     server.listen(app.cfg().port,'127.0.0.1');await once(server,'listening');
     app.tasks.recover();
@@ -137,6 +141,10 @@ async function main():Promise<void>{
     app.activityChains?.start();
     app.curiositySummary.start();
     app.corpusExtract.start();
+    app.videoMemory.start();
+    app.knowledgeOrganize.start();
+    app.externalPeopleProfiles.start();
+    app.singing?.start();
     process.once('SIGINT',stop);process.once('SIGTERM',stop);
     print(`DeepSeekFish ${app.mock?'Mock':'Live'} 运行中：http://127.0.0.1:${app.cfg().port}；Ctrl+C 停止。`);
     print('本机令牌位于 runtime/data/admin-token。真实 Codex 无人值守执行关闭。');
