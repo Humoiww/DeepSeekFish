@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {Bot} from '../src/agent/bot.js';
 import {BudgetedModel} from '../src/agent/model.js';
@@ -109,6 +110,29 @@ test('uncertain outbound delivery is never replayed and concurrent Tieba drafts 
   assert.equal(submissions,1);
   assert.equal(queue.pendingPublication('later')?.state,'queued');
   assert.equal((await submit('first','fixture reply',unexpected)).reused,true);
+
+  // Paging a filtered history must never enqueue, replay, or acknowledge a publication.
+  const dir=path.join(f.root,'history'),history=new TiebaOperationQueue(dir,{describe:()=>({}),cancel:unexpected,restart:unexpected});
+  const writer=new DatabaseSync(path.join(dir,'actions.sqlite'));
+  try{
+    writer.exec("CREATE TABLE tieba_actions(id TEXT PRIMARY KEY,created INTEGER,request TEXT,state TEXT,result TEXT)");
+    const add=writer.prepare("INSERT INTO tieba_actions VALUES(?,?,?, ?,?)");
+    for(let i=1;i<=45;i++)add.run('r'+i,i,'{"action":"reply"}',i%2?'rejected':'confirmed',
+      i%2?'{"error":"fixture"}':'{"published":true}');
+    const page=(offset:number,mode:'all'|'attention'|'dismissed')=>history.snapshot(offset,false,true,'r2',
+      {mode,watermark:3,overrides:[['r1',false],['r41',true]]});
+    const firstPage=page(0,'all'),nextPage=page(20,'all'),lastPage=page(40,'all');
+    assert.deepEqual([firstPage,nextPage,lastPage].map(p=>p.completed.length),[20,20,3]);
+    assert.equal(new Set([...firstPage.completed,...nextPage.completed,...lastPage.completed].map(i=>i.id)).size,43);
+    assert.ok('selected' in firstPage);
+    assert.equal(firstPage.selected?.id,'r2');
+    assert.deepEqual(firstPage.issueCounts,{attention:21,dismissed:2});
+    assert.deepEqual(page(0,'dismissed').completed.map(i=>i.id),['r41','r3']);
+    assert.deepEqual(page(20,'attention').completed.map(i=>i.id),['r1']);
+    writer.prepare("UPDATE tieba_actions SET result=?,state='confirmed' WHERE id='r1'").run('{"publicVerified":true}');
+    assert.equal(page(0,'attention').hasMore,false);
+    assert.equal(writer.prepare('SELECT count(*) AS n FROM tieba_operations').get()?.n,0);
+  }finally{writer.close();history.close();}
 
   const settings=JSON.stringify({enabled:true,owner,startsOn:day,timezone:PROJECT_TIMEZONE});
   writePrivate(f.root,'runtime/data/daily-news.json',settings);

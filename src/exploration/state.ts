@@ -161,6 +161,7 @@ export class ExplorationState{
       CREATE TABLE IF NOT EXISTS curiosity_revisions(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,run_id TEXT NOT NULL,version INTEGER NOT NULL,at INTEGER NOT NULL,entry TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS exploration_proposals(task_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,created INTEGER NOT NULL);`);
     store.db.exec('CREATE TABLE IF NOT EXISTS exploration_observations(run_id TEXT NOT NULL,step INTEGER NOT NULL,tool TEXT NOT NULL,data TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(run_id,step))');
+    store.db.exec("CREATE INDEX IF NOT EXISTS exploration_reply_time ON exploration_observations(at) WHERE tool IN ('publish_tieba','check_tieba_publication')");
     store.transaction(()=>{if(!store.db.prepare('PRAGMA table_info(exploration_runs)').all().some((c:any)=>c.name==='instruction'))store.db.exec('ALTER TABLE exploration_runs ADD COLUMN instruction TEXT');
     for(const column of ['web_tokens','unknown_tokens','web_nano'])if(!store.db.prepare('PRAGMA table_info(exploration_runs)').all().some((c:any)=>c.name===column))store.db.exec('ALTER TABLE exploration_runs ADD COLUMN '+column+' INTEGER NOT NULL DEFAULT 0');
     store.db.exec("UPDATE exploration_runs SET state='failed' WHERE state='paused' AND finished IS NOT NULL AND error IS NOT NULL");});
@@ -271,6 +272,9 @@ export class ExplorationState{
   observation(run:string,step:number,tool:string,args:any,result:any){
     // Compact factual index outlives verbose traces; this is not a required model report.
     const a=JSON.stringify(args),summary:any={};
+    if(tool==='publish_tieba'||tool==='check_tieba_publication'){
+      for(const k of ['skipped','reused','mode','queued','submitted','publicVerified','published'])if(result?.[k]!==undefined)summary[k]=result[k];
+    }
     for(const k of ['url','title','error','stage','submissionStatus','requestSent','requestId','elapsedMs','providerCode','retcode','sent','deliveryStatus','imageId','catalogId','id','version','state','billing'])if(result?.[k]!==undefined)summary[k]=result[k];
     if(isCuriosityTool(tool)&&typeof result?.error==='string'){
       for(const k of ['field','reason','hint','currentVersion','submittedVersion'])if(result[k]!==undefined)summary[k]=result[k];

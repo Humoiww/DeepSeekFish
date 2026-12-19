@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN" data-appearance="glass">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="light"><title>DeepSeekFish · 本地助手</title><link rel="icon" href="/fish.svg" type="image/svg+xml"><script src="/appearance.js"></script><link rel="stylesheet" href="/web.css?v=people-2"><script type="module" src="/web.js?asset=portrait-motion"></script><script src="/web.js?v=neon" defer></script><script src="/neon.js?v=conversation" defer></script><script src="/corpus.js?v=1" defer></script><script src="/ask-gpt.js" defer></script><script src="/people.js?v=2" defer></script><script src="/media.js?v=1" defer></script><script src="/activity.js?v=neon" defer></script><script src="/exploration.js?v=tieba-patrol-1" defer></script><script src="/tieba.js?v=tieba-issues-2" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content"><meta name="color-scheme" content="light"><title>DeepSeekFish · 本地助手</title><link rel="icon" href="/fish.svg" type="image/svg+xml"><script src="/appearance.js"></script><link rel="stylesheet" href="/web.css?v=astra-studio"><script type="module" src="/web.js?asset=portrait-motion"></script><script src="/web.js?v=neon" defer></script><script src="/neon.js?v=astra-studio" defer></script><script src="/corpus.js?v=1" defer></script><script src="/ask-gpt.js" defer></script><script src="/people.js?v=2" defer></script><script src="/media.js?v=1" defer></script><script src="/activity.js?v=astra" defer></script><script src="/exploration.js?v=tieba-patrol-1" defer></script><script src="/tieba.js?v=tieba-page-20" defer></script></head>
 <body>
 <script src="/bilibili.js?v=7" defer></script>
 <div class="app-shell">
@@ -23,7 +23,7 @@
         <div class="sidebar-feature"><button id="media-button" class="sidebar-action"><span>▣</span> 图库与表情包 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 图库与表情包" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="exploration-button" class="sidebar-action"><span>♧</span> 自主探索 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 自主探索" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="activity-button" class="sidebar-action"><span>≡</span> 活动记录 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 活动记录" title="拖动排序，也可使用方向键">⠿</button></div>
-        <div class="sidebar-feature"><button id="neon-button" class="sidebar-action"><span>⌘</span> Neon / Codex <small id="neon-badge" hidden>运行中</small><span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 Neon / Codex" title="拖动排序，也可使用方向键">⠿</button></div>
+        <div class="sidebar-feature"><button id="neon-button" class="sidebar-action"><span>⌘</span> Astra / Neon <small id="neon-badge" hidden>运行中</small><span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 Astra / Neon" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="persona-button" class="sidebar-action"><span>✎</span> 人格与提示词 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 人格与提示词" title="拖动排序，也可使用方向键">⠿</button></div>
         <div class="sidebar-feature"><button id="settings-button" class="sidebar-action"><span>⚙</span> 连接与设置 <span class="arrow">↗</span></button><button type="button" class="sidebar-grip" aria-label="移动 连接与设置" title="拖动排序，也可使用方向键">⠿</button></div>
       </nav>
@@ -323,22 +323,64 @@
 
 <dialog id="neon-dialog" aria-labelledby="neon-title">
   <header class="neon-heading">
-    <h2 id="neon-title">Neon / Codex</h2>
-    <button id="neon-reset-conversation" type="button" class="quiet-button" disabled>新开开发对话</button>
+    <h2 id="neon-title">Astra / Neon</h2>
     <button id="neon-refresh" type="button" class="quiet-button">刷新</button>
     <button id="neon-close" type="button" class="icon-button" aria-label="关闭开发记录">×</button>
   </header>
   <section class="neon-monitor" aria-label="运行状态">
+    <div class="neon-backend-bar">
+      <strong id="astra-conversation">astra龙姐 · 读取中</strong>
+      <button id="astra-reset-conversation" type="button" class="quiet-button" disabled>新开 Astra 对话</button>
+    </div>
+    <div class="neon-backend-bar">
+      <strong id="neon-conversation">Neon小猫 · 读取中</strong>
+      <button id="neon-reset-conversation" type="button" class="quiet-button" disabled>新开 Neon 对话</button>
+    </div>
+    <div class="neon-backend-bar">
+      <strong id="neon-backend-current">通道读取中</strong>
+      <button id="neon-backend-switch" type="button" class="quiet-button" disabled>切换通道</button>
+    </div>
     <div class="neon-monitor-header">
-      <p><strong id="neon-stage">读取中</strong> <span id="neon-elapsed" class="muted"></span><br><small id="neon-conversation" class="muted">主会话读取中</small></p>
+      <p><strong id="neon-stage">读取中</strong> <span id="neon-elapsed" class="muted"></span></p>
       <button id="neon-stop" type="button" class="neon-stop" disabled>手动打断当前工作</button>
     </div>
     <p id="neon-feedback" role="status" hidden></p>
     <ol id="neon-events" class="neon-events" hidden></ol>
+    <details class="neon-backend-settings">
+      <summary>通道与 Google AI API 设置</summary>
+      <form id="neon-backend-form" autocomplete="off">
+        <fieldset id="neon-backend-fields" disabled>
+          <label>通道<select id="neon-backend-provider">
+            <option value="agy">Antigravity 账号（默认）</option><option value="gemini_api">Google AI API Key</option>
+          </select></label>
+          <label class="neon-backend-fallback"><input id="neon-backend-fallback" type="checkbox">Antigravity 额度用尽、限流或登录失效时自动回退到 Google AI API</label>
+          <label class="neon-backend-wide">Google AI API Key <input id="neon-backend-key" type="password" maxlength="256" autocomplete="new-password" placeholder="输入 AIza..."></label>
+          <div class="neon-backend-model">
+            <label>模型<input id="neon-backend-model" list="neon-backend-models" maxlength="100" required></label>
+            <button id="neon-backend-refresh-models" type="button" class="quiet-button">↻ 刷新模型</button>
+          </div>
+          <datalist id="neon-backend-models">
+            <option value="gemini-4-neon"><option value="gemini-4-argon"><option value="gemini-4-carbon">
+            <option value="gemini-4-hydrogen"><option value="gemini-3.8-flash"><option value="gemini-3.1-pro-preview">
+          </datalist>
+          <label>思考强度<select id="neon-backend-effort">
+            <option value="low">low</option><option value="medium">medium</option><option value="high">high</option>
+          </select></label>
+          <label class="neon-backend-wide">API Base URL <input id="neon-backend-url" type="url" maxlength="512" placeholder="https://generativelanguage.googleapis.com/v1beta" required></label>
+          <div class="neon-backend-actions neon-backend-wide">
+            <button id="neon-backend-save" type="submit" class="quiet-button">保存配置</button>
+            <button id="neon-backend-test" type="button" class="quiet-button">测试 API 连通性</button>
+            <button id="neon-backend-clear" type="button" class="quiet-button">清除密钥</button>
+          </div>
+        </fieldset>
+      </form>
+      <p id="neon-backend-feedback" role="status" hidden></p>
+    </details>
   </section>
   <nav class="neon-tabs" aria-label="开发记录分类">
-    <button type="button" data-neon-tab="agy" aria-pressed="true">Agy 实际记录</button>
-    <button type="button" data-neon-tab="codex" aria-pressed="false">Codex 实际记录</button>
+    <button type="button" data-neon-tab="astra" aria-pressed="true">Astra 对话</button>
+    <button type="button" data-neon-tab="agy" aria-pressed="false">Neon 对话</button>
+    <button type="button" data-neon-tab="codex" aria-pressed="false">Neon 执行</button>
     <button type="button" data-neon-tab="tasks" aria-pressed="false">开发与上线</button>
   </nav>
   <div class="neon-body">

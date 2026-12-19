@@ -29,13 +29,31 @@ export function executionLimit(action:string,publicationInput=false){
  if(action==='moderator')return 180000;
  if(['start','publication-start'].includes(action))return 120000;
  if(action==='close')return 15000;
- if(['frame','publication-frame','input','logout'].includes(action))return 30000;
+ if(['frame','publication-frame','input','logout','like'].includes(action))return 30000;
  return 90000;
 }
 const parse=(v:string|null)=>{try{return JSON.parse(v??'null');}catch{return null;}};
 const replyAction=(action:unknown)=>action==='reply'||action==='comment';
 const activeState=(state:string)=>state==='queued'||state==='running'||state==='cleaning';
 const publishAction=(action:string)=>action==='publish'||action==='publication-submit';
+export type ReplyFilter={mode:'all'|'attention'|'dismissed';watermark:number;overrides:[string,boolean][]};
+export function validReplyFilter(value:any):value is ReplyFilter{
+ return !!value&&typeof value==='object'&&Object.keys(value).every(k=>['mode','watermark','overrides'].includes(k))&&
+  ['all','attention','dismissed'].includes(value.mode)&&Number.isSafeInteger(value.watermark)&&value.watermark>=0&&
+  Array.isArray(value.overrides)&&value.overrides.every((e:unknown)=>Array.isArray(e)&&e.length===2&&
+   typeof e[0]==='string'&&e[0].length>0&&e[0].length<=240&&!/[\u0000-\u001f\u007f]/.test(e[0])&&typeof e[1]==='boolean');
+}
+export function replyProblem(item:any):boolean{
+ const r=item?.result;
+ return !activeState(item?.state)&&!(r?.publicVerified||r?.published||r?.visibility==='public'||r?.outcome==='public')&&
+  !!(r?.error||['challenge','failed','unknown','removed','interrupted','timeout'].includes(r?.outcome));
+}
+type ReplyKey={id:string;created:number;active:boolean;running:boolean;at:number;problem:boolean};
+// Only the fields that affect issue counts. No request bodies, diagnostics, evidence or steps.
+const statusFields=['publicVerified','published','visibility','error','outcome','mode','deliveryStatus']
+ .map(field=>`'${field}',result->'$.${field}'`).join(',');
+const statusProjection=`CASE WHEN result IS NOT NULL THEN json_object(${statusFields},
+ 'submitted',json(coalesce(result->'$.submitted','false'))) END`;
 function livePublish(value:any,error?:unknown){
  const result=value?.publicationWork?.result??value,diagnostic=(error as ProviderError|undefined)?.diagnostic;
  if(result?.mode==='preview'||result?.outcome==='preview'||result?.reused===true)return false;
@@ -70,6 +88,15 @@ function operationItem(row:Row){
  * screenshots, cookies and raw browser responses never enter this journal. */
 function outcome(action:string,value:any,error?:unknown){
  if(error)return {outcome:'failed',error:codeOf(error),diagnostic:errorDiagnostic(error)};
+ if(action==='like'&&value){
+  const receipt=value.receipt;
+  const status=value.deliveryStatus;
+  return {outcome:value.mode==='preview'?'preview':status==='confirmed'?'confirmed':status==='unconfirmed'?'unknown':
+   receipt?.challenge?'challenge':value.error?'failed':'done',requestId:value.requestId,liked:value.liked,alreadyLiked:value.alreadyLiked,
+   deliveryStatus:status,url:value.url,scope:value.scope,requestSent:value.requestSent,reused:value.reused,skipped:value.skipped,error:value.error,
+   ...(value.retryAt?{retryAt:value.retryAt}:{}),...(receipt?{receipt:{transport:receipt.transport,responseKind:receipt.responseKind,
+    errorCode:receipt.errorCode,errorMessage:receipt.errorMessage,accepted:receipt.accepted,challenge:receipt.challenge,notSubmitted:receipt.notSubmitted}}:{})};
+ }
  const publication=['publish','publication-start','publication-submit','publication-check','verify'].includes(action);
  const r=publication?(value?.publicationWork?.result??value):action==='moderator'?value:undefined;
  if(r){
@@ -358,7 +385,9 @@ export class TiebaOperationQueue {
   this.clearPaceTimer();
   const autoPaused=(job:Job)=>job.action==='publish'&&!!this.verificationPause;
   const at=this.now(),manual=this.jobs.findIndex(job=>job.action==='publication-submit');
-  const index=manual>=0?manual:this.jobs.findIndex(job=>!autoPaused(job)&&(job.action!=='publish'||at>=this.nextPublishAt));
+  const publishReady=!this.verificationPause&&at>=this.nextPublishAt&&this.jobs.some(job=>job.action==='publish');
+  const index=manual>=0?manual:this.jobs.findIndex(job=>!autoPaused(job)&&(job.action!=='publish'||at>=this.nextPublishAt)&&
+   !(job.action==='like'&&publishReady));
   if(index<0){
    if(this.jobs.some(job=>!autoPaused(job))){
     const wait=Math.min(MAX_TIMER_MS,Math.max(10,this.nextPublishAt-at));
@@ -405,9 +434,11 @@ export class TiebaOperationQueue {
       deliveryStatus:last?.publicVerified?'confirmed':accepted?'accepted':before||refused?'failed':'unconfirmed',requestSent:before?false:accepted||refused||counter&&attempts>0?true:null,postId:last?.id,
       ...(counter?{httpAttempts:attempts,responseReceived:phase.responseReceived}:{}),providerCode:receipt?.errorCode});
     }
+    if(row.action==='like')Object.assign(details,{submissionStatus:'unknown',deliveryStatus:'unconfirmed',requestSent:null,retryScheduled:false});
     const finalOperation=stopped?.operation??completed;
     if(!job.paced&&publishAction(row.action)&&livePublish(finalOperation.kind==='value'?finalOperation.value:undefined,finalOperation.kind==='error'?finalOperation.error:undefined))this.advancePublishPacing();
-    result.feedback=details;this.finish(job.id,result);job.reject(new ProviderError(reason,details));
+    const errorCode=row.action==='like'?'TIEBA_LIKE_UNCONFIRMED':reason;
+    result.error=errorCode;result.feedback=details;this.finish(job.id,result);job.reject(new ProviderError(errorCode,details));
     if(!stopped?.cleaned.ok){this.stopping=true;this.lifecycle.restart();}
    }else if(completed.kind==='error'){if(!job.paced&&publishAction(row.action)&&livePublish(undefined,completed.error))this.advancePublishPacing();this.finish(job.id,outcome(row.action,null,completed.error));job.reject(completed.error);}
    else{if(!job.paced&&publishAction(row.action)&&livePublish(completed.value))this.advancePublishPacing();this.finish(job.id,outcome(row.action,completed.value));job.resolve(completed.value);}
@@ -438,8 +469,8 @@ export class TiebaOperationQueue {
   return {...operationItem(row),queuePosition:position?.queuePosition??null,scheduledAt:position?.scheduledAt??null};
  }
  private finish(id:string,result:unknown){this.db.prepare("UPDATE tieba_operations SET state='done',finished=?,payload=NULL,result=? WHERE id=?").run(this.now(),JSON.stringify(result),id);this.prune();}
- snapshot(offset=0,activeOnly=false,replies=false,selectedId?:string){
-  if(replies)return this.replySnapshot(offset,activeOnly,selectedId);
+ snapshot(offset=0,activeOnly=false,replies=false,selectedId?:string,filter?:ReplyFilter){
+  if(replies)return this.replySnapshot(offset,activeOnly,selectedId,filter);
   const limit=20;
   const active=(this.db.prepare("SELECT * FROM tieba_operations WHERE state IN ('queued','running','cleaning') ORDER BY created,rowid LIMIT 100").all() as Row[]).map(row=>this.item(row));
   const counts=Object.fromEntries((this.db.prepare('SELECT state,count(*) AS count FROM tieba_operations GROUP BY state').all() as {state:string;count:number}[]).map(r=>[r.state,r.count]));
@@ -450,24 +481,66 @@ export class TiebaOperationQueue {
   const total=(counts.done??0)+(counts.interrupted??0)+(counts.cancelled??0);
   return {at:this.now(),publishPacing:this.publishPacing(),counts:{queued:counts.queued??0,running:(counts.running??0)+(counts.cleaning??0),completed:total},active,completed,offset,limit,hasMore:!activeOnly&&offset+completed.length<total};
  }
- private replySnapshot(offset:number,activeOnly:boolean,selectedId?:string){
-  const hasJournal=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='tieba_actions'").get();
-  // Page the lightweight IDs first. Read receipts and full bodies only for rows actually shown.
-  const rows=new Map<string,{id:string;created:number;active:boolean;running:boolean;reply:boolean}>();
+ private replyCache?:{version:string;ordered:ReplyKey[];byId:Map<string,ReplyKey>};
+ private replyIndex(hasJournal:boolean){
+  // total_changes covers this connection, data_version covers the journal's separate writer.
+  const version=String(this.db.prepare("SELECT total_changes()||':'||data_version AS v FROM pragma_data_version").get()?.v);
+  if(this.replyCache?.version===version)return this.replyCache;
+  type Entry=ReplyKey&{reply:boolean;publishedAt?:number;delivery?:ReturnType<typeof outcome>};
+  const rows=new Map<string,Entry>();
   if(hasJournal){
-   for(const row of this.db.prepare("SELECT id,created FROM tieba_actions WHERE json_extract(request,'$.action') IN ('comment','reply')").all() as {id:string;created:number}[])
-    rows.set(row.id,{...row,reply:true,active:false,running:false});
+   const journal=this.db.prepare(`SELECT id,created,state,${statusProjection} AS flags,
+     ${rejectedLoadFailureSql} AS legacy FROM tieba_actions WHERE json_extract(request,'$.action') IN ('comment','reply')`);
+   for(const row of journal.iterate() as Iterable<{id:string;created:number;state:string;flags:string|null;legacy:number}>){
+    const flags=parse(row.flags);
+    const delivery=outcome('publish',row.legacy?{...flags,submitted:null,error:'TIEBA_PUBLICATION_UNCONFIRMED'}:flags);
+    if(row.state==='held'&&delivery.outcome==='done')delivery.outcome='unknown';
+    rows.set(row.id,{id:row.id,created:row.created,at:row.created,active:false,running:false,reply:true,delivery,
+     problem:replyProblem({result:delivery})});
+   }
   }
-  for(const op of this.db.prepare(`SELECT ${operationRequest} AS id,created,state,json_extract(metadata,'$.action') AS kind FROM tieba_operations WHERE ${publicationStep} ORDER BY created`).all() as {id:string;created:number;state:string;kind:string}[]){
+  const operations=this.db.prepare(`SELECT ${operationRequest} AS id,action,created,finished,state,json_extract(metadata,'$.action') AS kind,
+    ${statusProjection} AS flags,json_type(result,'$.timeout')='object' AS timeout
+    FROM tieba_operations WHERE ${publicationStep} ORDER BY created,rowid`);
+  for(const op of operations.iterate() as Iterable<{id:string;action:string;created:number;finished:number|null;state:string;kind:string;flags:string|null;timeout:number}>){
    if(!op.id)continue;
-   const row=rows.get(op.id)??{id:op.id,created:op.created,reply:false,active:false,running:false};
+   const row:Entry=rows.get(op.id)??{id:op.id,created:op.created,at:op.created,reply:false,active:false,running:false,problem:false};
    row.reply ||= replyAction(op.kind);
    row.active ||= activeState(op.state);
    row.running ||= op.state==='running'||op.state==='cleaning';
+   if(op.action==='publish')row.publishedAt??=op.created;
+   row.at=Math.max(row.publishedAt??op.created,op.finished??0);
+   // The latest finished operation is authoritative unless the journal supersedes it.
+   const flags=parse(op.flags);
+   const result=op.timeout?{...row.delivery,...Object.fromEntries(Object.entries(flags??{}).filter(([,v])=>v!=null))}:{...flags,...row.delivery};
+   row.problem=!row.active&&replyProblem({result});
    rows.set(op.id,row);
   }
-  const ordered=[...rows.values()].filter(row=>row.reply).sort((a,b)=>b.created-a.created||a.id.localeCompare(b.id));
-  const pending=ordered.filter(row=>row.active),finished=ordered.filter(row=>!row.active);
+  const ordered:ReplyKey[]=[];
+  for(const {id,created,active,running,at,problem,reply} of rows.values())if(reply)ordered.push({id,created,active,running,at,problem});
+  ordered.sort((a,b)=>b.created-a.created||a.id.localeCompare(b.id));
+  return this.replyCache={version,ordered,byId:new Map(ordered.map(r=>[r.id,r]))};
+ }
+ private replySnapshot(offset:number,activeOnly:boolean,selectedId?:string,filter?:ReplyFilter){
+  const hasJournal=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='tieba_actions'").get();
+  const {ordered,byId}=this.replyIndex(hasJournal),overrides=new Map(filter?.overrides);
+  const dismissed=(row:ReplyKey)=>overrides.get(row.id)??(row.problem&&row.at>0&&row.at<=(filter?.watermark??0));
+  const matches=(row:ReplyKey)=>!filter||(filter.mode==='dismissed'?dismissed(row):!dismissed(row)&&(filter.mode!=='attention'||row.problem));
+  const issueCounts={attention:0,dismissed:0},limit=20,page:ReplyKey[]=[],pending:ReplyKey[]=[];
+  let totalCompleted=0,completedCount=0,running=0,queued=0;
+  for(const row of ordered){
+   if(row.active){
+    if(row.running)running++;else queued++;
+    if((activeOnly||!filter)&&matches(row))pending.push(row);
+    continue;
+   }
+   totalCompleted++;
+   if(dismissed(row))issueCounts.dismissed++;
+   else if(row.problem)issueCounts.attention++;
+   if(!matches(row))continue;
+   if(!activeOnly&&completedCount>=offset&&page.length<limit)page.push(row);
+   completedCount++;
+  }
   const steps=this.db.prepare(`SELECT * FROM tieba_operations WHERE ${publicationStep} AND ${operationRequest}=? ORDER BY created,rowid`);
   const journal=hasJournal?this.db.prepare('SELECT request,result,state FROM tieba_actions WHERE id=?'):undefined;
   const describe=(row:typeof ordered[number])=>{
@@ -480,17 +553,19 @@ export class TiebaOperationQueue {
    const delivery=saved?outcome('publish',legacyLoadFailure?{...receipt,submitted:null,deliveryStatus:'unconfirmed',error:'TIEBA_PUBLICATION_UNCONFIRMED'}:receipt):undefined;
    const result=item?.result?.timeout?{...delivery,...item.result,delivery}:{...item?.result,...delivery};
    if(saved?.state==='held'&&!row.active&&result.outcome==='done')result.outcome='unknown';
-   return {...item,id:row.id,action:'publish',state:item?.state??'done',createdAt:original?.createdAt??row.created,
+   return {...item,...(filter?{problem:row.problem,dismissed:dismissed(row)}:{}),id:row.id,action:'publish',state:item?.state??'done',createdAt:original?.createdAt??row.created,
     metadata:{...(original?original.metadata:{source:'publication_history'}),...parse(saved?.request??null),requestId:row.id},
     result,canVerify:!!saved&&(legacyLoadFailure||!['preview','held','rejected'].includes(saved.state)),
     steps:items.map(({action,state,createdAt,finishedAt,result})=>({action,state,createdAt,finishedAt,outcome:result?.outcome,error:result?.error}))};
   };
-  const limit=20,active=pending.map(describe),completed=activeOnly?[]:finished.slice(offset,offset+limit).map(describe);
-  const selected=selectedId?rows.get(selectedId):undefined;
+  const active=pending.map(describe),completed=page.map(describe);
+  const selected=selectedId?byId.get(selectedId):undefined;
   const workerBusy=!!this.db.prepare("SELECT 1 FROM tieba_operations WHERE state IN ('running','cleaning') AND action NOT IN ('frame','publication-frame') LIMIT 1").get();
-  return {view:'replies',at:this.now(),publishPacing:this.publishPacing(),workerBusy,counts:{queued:active.filter(item=>item.state==='queued').length,
-   running:active.filter(item=>item.state!=='queued').length,completed:finished.length},
-   active,completed,selected:selected?.reply?active.find(i=>i.id===selectedId)??completed.find(i=>i.id===selectedId)??describe(selected):undefined,offset,limit,hasMore:!activeOnly&&offset+completed.length<finished.length};
+  return {view:'replies',at:this.now(),publishPacing:this.publishPacing(),workerBusy,
+   counts:{queued,running,completed:completedCount,...(filter?{totalCompleted}:{})},
+   ...(filter?{issueCounts,dismissedAllAt:filter.watermark}:{}),
+   active,completed,selected:selected?active.find(i=>i.id===selectedId)??completed.find(i=>i.id===selectedId)??describe(selected):undefined,
+   offset,limit,hasMore:!activeOnly&&offset+completed.length<completedCount};
  }
  stop(){this.stopping=true;this.clearPaceTimer();}
  async drained(){if(this.running)await new Promise<void>(resolve=>this.drainWaiters.push(resolve));}

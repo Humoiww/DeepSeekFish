@@ -14,7 +14,7 @@ export function developmentActivityRecord(job:Job){
  const requests=job.requests.length>6?[job.requests[0],...job.requests.slice(-5)]:job.requests;
  return diagnosticSafe({
   id:job.id,created:job.created,updated:job.modified,phase:job.phase,
-  backend:job.backend,agyStage:job.agyStage,codexRetries:job.codexRetries,agySummary:job.agySummary,
+  target:job.target,backend:job.backend,agyStage:job.agyStage,codexRetries:job.codexRetries,agySummary:job.agySummary,
   goal:job.goal.slice(0,4000),criteria:job.criteria.slice(0,20),reason:job.reason,report:job.report,
   requests:requests.map(request=>({at:request.at,text:request.text.slice(0,8000),
    brief:request.intent&&request.intent.action!=='cancel'?request.intent.brief:undefined})),

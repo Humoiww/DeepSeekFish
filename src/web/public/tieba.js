@@ -67,7 +67,7 @@
   }
  });
  for(const button of document.querySelectorAll('[data-tieba-filter]'))button.onclick=()=>{
-  queueFilter=button.dataset.tiebaFilter;queueKey='';if(queueData)renderQueue(queueData);void refreshQueue(0);
+  queueFilter=button.dataset.tiebaFilter;queueKey='';void refreshQueue(0);
  };
  async function verifyQueueReply(requestId){
   if(queueChecks.get(requestId)?.checking)return;
@@ -402,7 +402,8 @@
   catch(e){error.textContent=e.message==='TIEBA_QUEUE_PAUSE_CHANGED'?'出现了新的人工验证，请查看最新状态。':failureText(e.message);}
   finally{await refreshPending();button.disabled=false;}
  };
- setInterval(()=>{void refreshQueue();void refreshPending();},2500);
+ // Older pages stay put while new replies arrive. Manual refresh still works.
+ setInterval(()=>{if(!queueData?.offset)void refreshQueue();void refreshPending();},2500);
  setInterval(updateCountdowns,1000);
  function render(s){
   currentStatus=s;
@@ -559,7 +560,9 @@
    for(const row of page.items){
     const request=row.request??{},label=request.title||request.content||row.id;
     const details=node('details'),summary=node('summary','',`${queueTime(row.created)} · ${historyLabels[row.state]||row.state} · ${label.slice(0,80)}`);
-    details.append(summary,node('pre','',JSON.stringify(row,null,2)));container.append(details);
+    details.append(summary);
+    details.addEventListener('toggle',()=>{if(details.open&&!details.querySelector('pre'))details.append(node('pre','',JSON.stringify(row,null,2)));});
+    container.append(details);
    }
    historyPage=page;$('tieba-actions-pagination').hidden=false;
    $('tieba-actions-page').textContent=recordRange(page.offset,page.items.length,page.total);

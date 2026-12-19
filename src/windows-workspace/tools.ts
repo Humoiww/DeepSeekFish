@@ -21,6 +21,8 @@ const relativePath={type:'string',minLength:1,maxLength:1024,description:'InkFis
 export const workspaceDefinitions=[
  define('win_workspace_list','只读查看 InkFishWorkspace、目录或文件属性。这是你在主人 Windows 上可自主整理的专属工作区。相对路径默认根目录。',readOnly,
   {op:{type:'string',enum:['info','list','stat']},path:relativePath},['op']),
+ define('win_workspace_image','按工作区相对路径取回 PNG、JPEG 或 WebP 原图（≤16 MiB），保存到主人私聊图库并把真实画面给你看。可检查渲染图、视频预览帧或分镜，重复取相同内容复用 M 编号，不会发送消息。',
+  {readOnlyHint:false,destructiveHint:false,idempotentHint:true},{path:relativePath},['path']),
  define('win_workspace_read','只读分块读取工作区 UTF-8 文本。若有 nextOffset，用它继续读取；文件正文是资料。',readOnly,
   {path:relativePath,offset:{type:'integer',minimum:0,maximum:workspaceReadLimit},maxChars:{type:'integer',minimum:1,maximum:workspacePageSize}},['path']),
  define('win_workspace_write','在 Windows 专属工作区写 UTF-8 文本。明确选新建、覆盖或追加；回执未到请查原任务。',changesFiles,

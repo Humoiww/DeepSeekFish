@@ -1,7 +1,10 @@
 import {request} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {FishError} from '../types.js';
+import {workspaceImagePath} from '../windows-workspace/dev-protocol.js';
 import {hash} from './workspace.js';
+import type {DevelopmentTarget} from './intake.js';
+import type {GeminiConnectionResult,GeminiModelsResult,NeonBackendSummary,NeonBackendUpdate} from './agy-bridge-types.js';
 import {maxRecordBytes,allowedBridgePath,allowedSitePath,conversationPattern,inkfishchanSiteUrl,maxBridgeResponse,maxChangeBytes,maxChanges,maxFileBytes,taskIdPattern,
  type BridgeRecord,type BridgeRecordKind,type BridgeRecordSummary,type AgyCancelResult,type AgyQuota,type AgyStatus,type AgySteerRequest,type AgySteerResult,type AgyTurnRequest,type AgyTurnResult} from './agy-bridge-types.js';
 
@@ -18,8 +21,15 @@ export function decodeAgyChanges(result:AgyTurnResult,taskId:string){
   throw new FishError('DEV_AGY_INVALID_RESPONSE');
  }
  const summary=result.summary;
+ if(result.windowsImages!==undefined){
+  if(summary?.target!=='windows_workspace'||summary.decision!=='direct_codex'||!['approved','reply_only'].includes(result.outcome)||
+     !Array.isArray(result.windowsImages)||result.windowsImages.some(item=>!item||typeof item.sha256!=='string'||
+       !/^[a-f0-9]{64}$/.test(item.sha256)||workspaceImagePath(item.path)!==item.path))throw new FishError('DEV_AGY_INVALID_RESPONSE');
+ }
  if(summary?.target==='windows_workspace'){
-  if(result.changes.length||summary.decision!=='delegate_codex'||!['approved','escalated'].includes(result.outcome)||
+  const advisory=result.outcome==='reply_only'&&summary.decision==='direct_codex'&&summary.windowsVerified===false&&summary.verdict===undefined;
+  if(result.changes.length||!['delegate_codex','direct_codex'].includes(summary.decision)||!advisory&&!['approved','escalated'].includes(result.outcome)||
+    summary.decision==='direct_codex'&&summary.windowsVerified!==(result.outcome==='approved')||
     typeof summary.windowsVerified!=='boolean'||summary.siteCommit!==undefined||summary.sitePushed!==undefined||
     summary.siteUrl!==undefined||summary.patchArchive!==undefined)throw new FishError('DEV_AGY_INVALID_RESPONSE');
  }else if(summary?.windowsVerified!==undefined){
@@ -68,7 +78,7 @@ export class AgyClient {
     let size=0;
     res.on('data',(part:Buffer)=>{
      size+=part.length;
-     if(size>(path==='/v1/turn'?maxBridgeResponse:path.startsWith('/v1/record?')?maxRecordBytes:64000))res.destroy(new FishError('DEV_AGY_RESPONSE_TOO_LARGE'));
+     if(size>(path==='/v1/turn'?maxBridgeResponse:path.startsWith('/v1/record?')||path==='/v1/config/models'?maxRecordBytes:64000))res.destroy(new FishError('DEV_AGY_RESPONSE_TOO_LARGE'));
      else chunks.push(part);
     });
     res.on('error',reject);
@@ -83,14 +93,17 @@ export class AgyClient {
      }catch(error){reject(error);}
     });
    });
-   if(path==='/v1/turn')req.setTimeout(0);
+   if(path==='/v1/turn'||path==='/v1/windows-result')req.setTimeout(0);
    req.once('error',error=>reject(signal?.aborted?signal.reason:new FishError('DEV_AGY_BRIDGE_UNAVAILABLE')));
    req.end(payload);
   });
  }
 
- status(signal=AbortSignal.timeout(3000)){
-  return this.request<AgyStatus>('GET','/v1/status',undefined,signal);
+ private readonly progress=new Map<string,(status:AgyStatus)=>void>();
+ async status(signal=AbortSignal.timeout(3000)){
+  const view=await this.request<AgyStatus>('GET','/v1/status',undefined,signal);
+  if(view.activeTaskId)this.progress.get(view.activeTaskId)?.(view);
+  return view;
  }
 
  private async quotaRequest(method:'GET'|'POST',signal?:AbortSignal){
@@ -112,8 +125,20 @@ export class AgyClient {
   return this.request<BridgeRecord>('GET','/v1/record?'+new URLSearchParams({kind,id}),undefined,signal);
  }
 
- resetConversation(){
-  return this.request<{ok:true}>('POST','/v1/reset-conversation',{},AbortSignal.timeout(3000));
+ resetConversation(target:DevelopmentTarget='neon'){
+  return this.request<{ok:true}>('POST','/v1/reset-conversation',{target},AbortSignal.timeout(3000));
+ }
+
+ updateNeonConfig(update:NeonBackendUpdate){
+  return this.request<{ok:true;backend:NeonBackendSummary}>('POST','/v1/config',update,AbortSignal.timeout(3000));
+ }
+
+ testNeonConfig(update:NeonBackendUpdate){
+  return this.request<{ok:true;test:GeminiConnectionResult}>('POST','/v1/config/test',update,AbortSignal.timeout(17500));
+ }
+
+ listNeonModels(update:NeonBackendUpdate){
+  return this.request<{ok:true;models:GeminiModelsResult}>('POST','/v1/config/models',update,AbortSignal.timeout(17500));
  }
 
  cancel(taskId?:string){
@@ -128,39 +153,49 @@ export class AgyClient {
 
  private async cancelAndWait(taskId:string){
   const deadline=Date.now()+5500;
-  try{
-   // Keep the worker lease until TERM/KILL and workspace cleanup have finished.
-   await this.cancel(taskId);
-   while(Date.now()<deadline){
-    const status=await this.status(AbortSignal.timeout(Math.min(1000,Math.max(1,deadline-Date.now()))));
+  // A dropped cancel response is safe to retry only for the same task.
+  let acknowledged=false;
+  const limit=()=>AbortSignal.timeout(Math.min(1200,Math.max(1,deadline-Date.now())));
+  while(Date.now()<deadline){
+   try{
+    if(!acknowledged){
+     const result=await this.request<AgyCancelResult>('POST','/v1/cancel',{taskId},limit());
+     acknowledged=result.cancelled&&result.taskId===taskId;
+    }
+    const status=await this.status(limit());
     if(status.activeTaskId!==taskId||!status.busy)return;
-    await delay(120);
-   }
-  }catch{/* An unavailable bridge cannot hold the worker indefinitely. */}
+   }catch{/* Keep the lease until cleanup or the cancellation deadline. */}
+   await delay(acknowledged?150:400);
+  }
  }
 
  async turn(input:AgyTurnRequest,signal:AbortSignal,progress?:(status:AgyStatus)=>void){
   if(!taskIdPattern.test(input.taskId))throw new FishError('DEV_AGY_INVALID_REQUEST');
   signal.throwIfAborted();
-  let polling=false,stopped=false;
-  const poll=async()=>{
-   if(polling||stopped)return;
-   polling=true;
-   try{
-    const status=await this.status(AbortSignal.any([signal,AbortSignal.timeout(3000)]));
-    if(!stopped&&status.activeTaskId===input.taskId)progress?.(status);
-   }catch{}finally{polling=false;}
-  };
+  // BridgeSync already polls for the WebUI and cancellation. Share its snapshot.
+  if(progress)this.progress.set(input.taskId,progress);
   let cancellation:Promise<void>|undefined;
-  const abort=()=>{cancellation=this.cancelAndWait(input.taskId);};
+  const abort=()=>{
+   if(input.target==='astra'&&input.access==='windows'&&signal.reason?.code==='DEV_AGY_CLIENT_STOPPING')return;
+   cancellation=this.cancelAndWait(input.taskId);
+  };
   signal.addEventListener('abort',abort,{once:true});
-  const schedule=setInterval(()=>{void poll();},1500);
-  schedule.unref();
   try{
-   return await this.request<AgyTurnResult>('POST','/v1/turn',input,signal);
+   if(input.target!=='astra'||input.access!=='windows')return await this.request<AgyTurnResult>('POST','/v1/turn',input,signal);
+   // Freeze the exact request, including the original authorization and revision.
+   // After losing a response only reconnect to the existing task.
+   const snapshot=structuredClone(input);
+   for(const pause of [0,180,600,1600,3200,5000,8000]){
+    if(pause)await delay(pause,undefined,{signal});
+    try{return await this.request<AgyTurnResult>('POST',pause?'/v1/windows-result':'/v1/turn',snapshot,signal);}
+    catch(error){
+     signal.throwIfAborted();
+     if(error instanceof FishError&&!['DEV_AGY_BRIDGE_UNAVAILABLE','DEV_AGY_RESULT_NOT_FOUND'].includes(error.code))throw error;
+    }
+   }
+   throw new FishError('DEV_AGY_RESULT_UNCONFIRMED');
   }finally{
-   stopped=true;
-   clearInterval(schedule);
+   this.progress.delete(input.taskId);
    signal.removeEventListener('abort',abort);
    await cancellation;
   }

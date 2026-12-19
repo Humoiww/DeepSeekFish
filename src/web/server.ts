@@ -295,6 +295,9 @@ export function webServer(app:WebApp,port=17862,onStop:()=>void=()=>{}){
         else if(url.pathname==='/api/exploration/run')value=app.exploration.manual();
         else if(url.pathname==='/api/exploration/cancel')value=app.exploration.cancel(b.runId);
         else if(url.pathname==='/api/neon/reset-conversation')value=app.neonResetConversation(b);
+        else if(url.pathname==='/api/neon/config')value=app.neonConfig(b);
+        else if(url.pathname==='/api/neon/config/test')value=app.neonConfigTest(b);
+        else if(url.pathname==='/api/neon/models')value=app.neonModels(b);
         else if(url.pathname==='/api/neon/interrupt')value=app.neonInterrupt(b);
         else if(url.pathname==='/api/activity/interrupt')value=app.activityInterrupt(b);
         else if(url.pathname==='/api/connection-presets')value=app.saveConnectionPreset(b);

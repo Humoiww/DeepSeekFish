@@ -73,7 +73,7 @@ export function saveKnowledgeSettings(root:string,input:unknown){
 export function knowledgePrompt(root:string){
   const s=knowledgeSnapshot(root),threshold=s.remindThreshold||'0（关闭）';
   return `知识库（${s.tokens}/${s.limit} token，版本 ${s.version}，整理提醒阈值 ${threshold}）\n`+
-    '这是你的长期记忆：知识、偏好、约定和经验可用update_knowledge按条增删改，QQ回复也可附带memory一起保存。内容与取舍由你决定，维护过程不播报。\n'+
+    '图片编号和作品归属查当前会话图库，不凭推测写入长期记忆。知识、偏好、约定和经验可用update_knowledge按条增删改，QQ回复也可附带memory一起保存。内容与取舍由你决定，维护过程不播报。\n'+
     (s.needsOrganize?'整理提醒：知识库用量已超过阈值。择机合并重复条目，删去过时细节，保留长期有用的记忆。\n':'')+(s.content||'（空）');
 }
 export function updateKnowledge(root:string,args:any){
@@ -86,6 +86,17 @@ export function updateKnowledge(root:string,args:any){
     for(const c of args.changes){
       if(!c||!['add','replace','delete'].includes(c.action)||Object.keys(c).some(k=>!['action','id','text'].includes(k))||
         (c.action!=='delete'&&typeof c.text!=='string')||(c.action!=='add'&&(!Number.isSafeInteger(c.id)||c.id<1)))throw new FishError('KNOWLEDGE_UPDATE_INVALID');
+      // Media references belong to one conversation. A guessed association must never
+      // become a global instruction in other sessions. Existing unrelated edits are safe.
+      if(c.action!=='delete'){
+        const refs=(text:string):string[]=>text.normalize('NFKC').toLowerCase().match(/(?:\bmedia-[a-f0-9]{8,}|\bm[1-9]\d*\b)/g)??[];
+        const prior=c.action==='replace'?before.lines.find(line=>line.id===c.id)?.text??'':'';
+        if(/图|作品|素材|渲染|分镜|表情|图库|挥手|龙姐|动画|截图|media-/i.test(c.text)&&refs(c.text).some(id=>!refs(prior).includes(id))||
+           refs(c.text).length&&/(?:\bm\d+\s*[=＝]|[=＝]\s*m\d+\b)/i.test(c.text)&&c.text!==prior){
+          db.exec('ROLLBACK');
+          return {ok:false,error:'KNOWLEDGE_PRIVATE_IMAGE_REF',message:'会话图片编号只保存在图库，不写入全局记忆。请去除编号，仅记录主人确认的偏好。',...before};
+        }
+      }
       if(c.action==='add')db.prepare('INSERT INTO knowledge(text) VALUES (?)').run(c.text);
       else if(c.action==='replace'){if(!db.prepare('UPDATE knowledge SET text=? WHERE id=?').run(c.text,c.id).changes)throw new FishError('KNOWLEDGE_LINE_MISSING');}
       else if(!db.prepare('DELETE FROM knowledge WHERE id=?').run(c.id).changes)throw new FishError('KNOWLEDGE_LINE_MISSING');
@@ -163,5 +174,5 @@ export function scheduleKnowledgeRenumber(root:string,expectedVersion?:number):P
 export const knowledgeUpdateParameters={type:'object',properties:{version:{type:'integer'},changes:{type:'array',items:{type:'object',properties:{action:{type:'string',enum:['add','replace','delete']},id:{type:'integer',description:'替换或删除的条目ID'},text:{type:'string',description:'添加或替换的内容'}},required:['action'],additionalProperties:false}}},required:['version','changes'],additionalProperties:false};
 export const knowledgeTools:ModelTool[]=[
   {type:'function',function:{name:'get_knowledge',description:'读取自己的知识库和当前 token 数。',parameters:{type:'object',properties:{},additionalProperties:false}}},
-  {type:'function',function:{name:'update_knowledge',description:'按条维护常驻长期知识库。使用当前版本和条目编号，token 上限见 get_knowledge 返回的 limit。',parameters:knowledgeUpdateParameters}},
+  {type:'function',function:{name:'update_knowledge',description:'按条维护常驻长期知识库。使用当前版本和条目编号。图片编号及归属留在会话图库，只记录主人确认的偏好。token 上限见 get_knowledge 返回的 limit。',parameters:knowledgeUpdateParameters}},
 ];

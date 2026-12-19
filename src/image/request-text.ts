@@ -1,6 +1,6 @@
 import {diagnosticSafe,ProviderError} from '../diagnostics.js';
 
-export interface ImageRequestText {referenceNotes?:string;context?:string}
+export interface ImageRequestText {withoutReference?:boolean;referenceNotes?:string;context?:string}
 
 export function safeImageText(text:string,maxLength:number):string{
  return String(diagnosticSafe(text))

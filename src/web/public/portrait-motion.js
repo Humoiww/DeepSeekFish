@@ -37,6 +37,7 @@ const atlas = {
 
 const width = 539;
 const height = 628;
+export {atlas as portraitAtlas};
 const radians = Math.PI / 180;
 
 function move(context, x, y, angle, sx = 1, sy = 1) {

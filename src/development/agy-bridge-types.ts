@@ -1,3 +1,7 @@
+import type {AstraAccess,DevelopmentTarget} from './intake.js';
+
+export const astraModel='gpt-6.3-astra';
+export const solModel='gpt-6.2-sol';
 export const bridgeRoots=['src','assets','docs','tests','third_party','prompts','personas'];
 export const maxChanges=250;
 export const maxFileBytes=40*1024*1024;
@@ -32,12 +36,24 @@ export type BridgeRecordKind=typeof bridgeRecordKinds[number];
 export const isBridgeRecordKind=(value:unknown):value is BridgeRecordKind=>
  typeof value==='string'&&bridgeRecordKinds.some(kind=>kind===value);
 export type BridgeEvent={at?:number;role:string;title:string;text?:string;exitCode?:number};
-export type BridgeRecordSummary={kind:BridgeRecordKind;id:string;updatedAt:number;bytes:number;taskId?:string};
+export type BridgeRecordSummary={target?:DevelopmentTarget;kind:BridgeRecordKind;id:string;updatedAt:number;bytes:number;taskId?:string};
 export type BridgeRecord={ok:true;record:BridgeRecordSummary;steps:BridgeEvent[];patch?:string;truncated?:boolean};
 export type AgyConversation={conversationId:string;updatedAt:number};
 export type AgyDelivery={text:string;at:number};
+export type NeonBackendConfig={
+ provider:'agy'|'gemini_api';fallbackToApi:boolean;geminiModel:string;
+ geminiEffort:'low'|'medium'|'high';geminiBaseUrl:string;
+};
+export type NeonBackendUpdate=Partial<NeonBackendConfig>&{apiKey?:string;clearApiKey?:boolean};
+export type NeonBackendSummary=NeonBackendConfig&{apiKeyConfigured:boolean;apiKeyHint?:string};
+export type GeminiConnectionResult={ok:boolean;latencyMs:number;model:string;error?:string;errorDetail?:string};
+export type GeminiModelsResult={ok:boolean;models:{id:string;displayName:string}[];truncated?:boolean;error?:string;errorDetail?:string};
+export const neonBackendDefaults:NeonBackendConfig={provider:'agy',fallbackToApi:false,geminiModel:'gemini-4-neon',
+ geminiEffort:'high',geminiBaseUrl:'https://generativelanguage.googleapis.com/v1beta'};
 export type AgyStatus={
- ok:true;busy:boolean;activeTaskId?:string;stage?:AgyStage;startedAt?:number;recentEvents?:BridgeEvent[];mainConversation?:AgyConversation;agyBin:string;codexSocket:string;
+ ok:true;busy:boolean;activeTarget?:DevelopmentTarget;astraThreadId?:string;astraModel?:string;astraEffort?:string;activeTaskId?:string;stage?:AgyStage;startedAt?:number;recentEvents?:BridgeEvent[];mainConversation?:AgyConversation;agyBin:string;codexSocket:string;
+ backend?:NeonBackendSummary;
+ activeProvider?:NeonBackendConfig['provider'];
 };
 export const agyQuotaTtlMs=10*60_000;
 export type AgyQuotaWindow={remainingPercent:number;resetAt?:number;resetText?:string};
@@ -50,7 +66,7 @@ export type AgySupplement={brief:string;ownerMessage:string;at:number};
 export type AgySteerRequest=AgySupplement&{taskId:string;source:string};
 export type AgySteerResult={ok:true;accepted:boolean;turnId?:string};
 export type AgyTurnRequest={
- taskId:string;mode:AgyMode;brief:string;ownerMessage:string;installedRevision:string;
+ taskId:string;target?:DevelopmentTarget;access?:AstraAccess;mode:AgyMode;brief:string;ownerMessage:string;installedRevision:string;
  repairReason?:string;lastDelivery?:AgyDelivery;supplements?:AgySupplement[];
 };
 export type AgyChange={name:string;sha256:string|null;contentBase64:string|null};
@@ -68,9 +84,10 @@ export type Review={
 export type AgyTurnResult={
  ok:true;taskId:string;outcome:'reply_only'|'need_clarification'|'approved'|'escalated';
  replyToFeiyu:string;conversationId?:string;codexSessionId?:string;codexRetries:number;steered?:{source:string;turnId:string}[];
- summary:{decision:Triage['decision'];verdict?:Review['verdict'];changedFiles?:string[];
+ summary:{decision:Triage['decision']|'direct_codex';verdict?:Review['verdict'];changedFiles?:string[];
   buildPassed?:boolean;testPassed?:boolean;patchArchive?:string;
   target?:AgyTarget;siteCommit?:string;siteUrl?:string;sitePushed?:boolean;windowsVerified?:boolean};
+ windowsImages?:{path:string;sha256:string}[];
  changes:AgyChange[];
 };
 
@@ -101,14 +118,18 @@ export const reviewSchema=object({
 
 const supplementFields={brief:string(8000),ownerMessage:string(8000,0),at:{type:'integer'} as const};
 export const turnSchema=object({
- taskId:string(36),mode:enumOf('development','chain_discussion'),brief:string(8000),ownerMessage:string(8000,0),
+ taskId:string(36),target:enumOf('astra','neon'),access:enumOf('discuss','implement','windows'),mode:enumOf('development','chain_discussion'),brief:string(8000),ownerMessage:string(8000,0),
  installedRevision:string(64),repairReason:string(8000),lastDelivery:object({text:string(600),at:{type:'integer'}},['text','at']),
  supplements:{type:'array',items:object(supplementFields,['brief','ownerMessage','at'])},
 },['taskId','mode','brief','ownerMessage','installedRevision']);
 
 export const steerSchema=object({taskId:string(36),source:string(64),...supplementFields},['taskId','source','brief','ownerMessage','at']);
-export const resetConversationSchema=object({},[]);
+export const emptyRequestSchema=object({},[]);
+export const resetConversationSchema=object({target:enumOf('astra','neon')},[]);
 export const cancelSchema=object({taskId:string(36)},[]);
+export const neonBackendSchema=object({provider:enumOf('agy','gemini_api'),fallbackToApi:{type:'boolean'},
+ geminiModel:string(100),geminiEffort:enumOf('low','medium','high'),geminiBaseUrl:string(512),
+ apiKey:string(256,0),clearApiKey:{type:'boolean'}},[]);
 
 export function matchesSchema(schema:Schema,value:unknown): boolean {
  switch(schema.type){

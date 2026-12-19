@@ -9,6 +9,7 @@ import { MAX_IMAGE_BYTES } from '../image/limits.js';
 import {decodeMedia} from './media-decoder.js';
 import {ProviderError} from '../diagnostics.js';
 import {imageRefHint,mediaShortRef,resolveImageRef} from './image-ref.js';
+import {workMetadata,type WorkOrigin} from './works.js';
 import {cleanTiebaEmoticons} from '../tieba/replies.js';
 export {decodeMedia} from './media-decoder.js';
 
@@ -44,21 +45,54 @@ export class QQMedia {
     finally{await reader.cancel().catch(()=>{});}
     return Buffer.concat(chunks);
   }
-  private async keepOriginal(conversation:string,sender:string,bytes:Buffer,at:number,sourceImageId?:string){
+  private async keepOriginal(conversation:string,sender:string,bytes:Buffer,at:number,sourceImageId?:string,guard?:()=>void){
     const id='media-'+createHash('sha256').update(conversation+'\0').update(bytes).digest('hex').slice(0,32);
-    const known=this.store.db.prepare('SELECT id FROM qq_media WHERE id=? AND conversation=?').get(id,conversation);
-    if(known){this.store.db.prepare('UPDATE qq_media SET observed=? WHERE id=?').run(at,id);return id;}
-    const size=(this.store.db.prepare('SELECT coalesce(sum(bytes),0) AS n FROM qq_media').get() as {n:number}).n;
-    if(size+bytes.length>536870912)throw new FishError('QQ_MEDIA_STORAGE_FULL');
-    const decoded=await decodeMedia(bytes),folder='runtime/memory/media/'+id;makeDir(this.root,folder);
-    const relative=folder+'/original.'+decoded.mime.split('/')[1],{frames,...meta}=decoded;
-    try{
-      fs.writeFileSync(safePath(this.root,relative),bytes,{flag:'wx',mode:0o600});
-      for(const frame of frames)fs.writeFileSync(safePath(this.root,folder+'/frame-'+frame.index+'.png'),frame.png,{flag:'wx',mode:0o600});
-      const info={...meta,frames:frames.map(({png,...frame})=>frame),...(sourceImageId?{sourceImageId}:{})};
-      this.store.db.prepare('INSERT INTO qq_media VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id,conversation,sender,relative,bytes.length,JSON.stringify(info),at,0,'','[]',0);
-    }catch(e){fs.rmSync(safePath(this.root,folder),{recursive:true,force:true});throw e;}
-    return id;
+    const known=()=>this.store.db.prepare('SELECT id FROM qq_media WHERE id=? AND conversation=?').get(id,conversation);
+    const decoded=known()?undefined:await decodeMedia(bytes);
+    // QQ and the broker can finish decoding the same file concurrently.
+    // Serialize the second lookup, quota check and file creation across processes.
+    return this.store.transaction(()=>{
+      guard?.();
+      if(known()){this.store.db.prepare('UPDATE qq_media SET observed=? WHERE id=?').run(at,id);return id;}
+      if(!decoded)throw new FishError('QQ_MEDIA_NOT_AVAILABLE');
+      const size=(this.store.db.prepare('SELECT coalesce(sum(bytes),0) AS n FROM qq_media').get() as {n:number}).n;
+      if(size+bytes.length>536870912)throw new FishError('QQ_MEDIA_STORAGE_FULL');
+      const folder='runtime/memory/media/'+id;makeDir(this.root,folder);
+      const relative=folder+'/original.'+decoded.mime.split('/')[1],{frames,...meta}=decoded;
+      try{
+        fs.writeFileSync(safePath(this.root,relative),bytes,{flag:'wx',mode:0o600});
+        for(const frame of frames)fs.writeFileSync(safePath(this.root,folder+'/frame-'+frame.index+'.png'),frame.png,{flag:'wx',mode:0o600});
+        const info={...meta,sha256:createHash('sha256').update(bytes).digest('hex'),frames:frames.map(({png,...frame})=>frame),...(sourceImageId?{sourceImageId}:{})};
+        this.store.db.prepare('INSERT INTO qq_media VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id,conversation,sender,relative,bytes.length,JSON.stringify(info),at,0,'','[]',0);
+      }catch(e){fs.rmSync(safePath(this.root,folder),{recursive:true,force:true});throw e;}
+      return id;
+    });
+  }
+  workspaceOriginal(owner:string,sha256:string){
+    const row=this.store.db.prepare("SELECT id,path,bytes FROM qq_media WHERE conversation=? AND json_extract(meta,'$.workspace.sha256')=?")
+      .get('private:'+owner,sha256) as Pick<MediaRow,'id'|'path'|'bytes'>|undefined;
+    if(!row)return;
+    if(!/^media-[a-f0-9]{32}$/.test(row.id)||!['png','jpeg','webp'].some(ext=>row.path==='runtime/memory/media/'+row.id+'/original.'+ext))throw new FishError('QQ_MEDIA_NOT_AVAILABLE');
+    const file=safePath(this.root,row.path),st=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(st?.isFile()&&st.nlink===1&&st.size===row.bytes&&st.size<=16*1024*1024)return fs.readFileSync(file);
+    throw new FishError('QQ_MEDIA_NOT_AVAILABLE');
+  }
+  async fromWorkspace(owner:string,bytes:Buffer,name:string,guard?:()=>void,origin:WorkOrigin='manual'){
+    if(!/^[1-9]\d{0,19}$/.test(owner))throw new FishError('WINDOWS_WORKSPACE_NOT_ALLOWED');
+    if(!['image/png','image/jpeg','image/webp'].includes(imageMime(bytes)))throw new FishError('WINDOWS_PREVIEW_FORMAT');
+    const conversation='private:'+owner;
+    const incoming=workMetadata(name,createHash('sha256').update(bytes).digest('hex'),origin);
+    const id=await this.keepOriginal(conversation,'DeepSeekFish',bytes,Date.now(),undefined,guard);
+    return this.store.transaction(()=>{
+      const row=this.row(conversation,id),meta=JSON.parse(row.meta),alreadyInLibrary=!!meta.workspace;
+      // A later verified handoff can identify a manual import. Opening it again cannot downgrade it.
+      if(!alreadyInLibrary||incoming.verified&&!meta.workspace.verified){
+        meta.workspace=incoming;
+        this.store.db.prepare("UPDATE qq_media SET meta=?,description=coalesce(nullif(description,''),?) WHERE id=? AND conversation=?")
+          .run(JSON.stringify(meta),incoming.label,id,conversation);
+      }
+      return {id,ref:mediaShortRef(row.rowid),source:'workspace' as const,label:meta.workspace.label as string,alreadyInLibrary};
+    });
   }
   async fromWeb(conversation:string,bytes:Buffer,url:string){
     const expected='media-'+createHash('sha256').update(conversation+'\0').update(bytes).digest('hex').slice(0,32);
@@ -130,7 +164,7 @@ export class QQMedia {
       if(seen.has(item.id))continue;seen.add(item.id);
       const row=this.row(conversation,item.id),meta=JSON.parse(row.meta);
       const frames=meta.frames.length<=allowance?meta.frames:Array.from({length:allowance},(_,i)=>meta.frames[allowance===1?0:Math.round(i*(meta.frames.length-1)/(allowance-1))]);
-      parts.push({type:'text',text:JSON.stringify({...this.describe(conversation,item.id),messageId:item.messageId,sampledFrames:frames.map((f:any)=>f.index+1),stickerHint:item.stickerHint,source:meta.web?'网页下载的原图':'QQ收到的图片',sampling:meta.pages>1?'按顺序抽帧，不是完整视频':undefined})});
+      parts.push({type:'text',text:JSON.stringify({...this.describe(conversation,item.id),messageId:item.messageId,sampledFrames:frames.map((f:any)=>f.index+1),stickerHint:item.stickerHint,source:meta.workspace?'Windows 工作区图片':meta.web?'网页下载的原图':'QQ收到的图片',sampling:meta.pages>1?'按顺序抽帧，不是完整视频':undefined})});
       for(const frame of frames){
         const file=safePath(this.root,'runtime/memory/media/'+item.id+'/frame-'+frame.index+'.png');
         parts.push({type:'text',text:JSON.stringify({imageId:item.id,ref:mediaShortRef(row.rowid),frame:frame.index+1,atMs:frame.atMs})},
@@ -201,8 +235,12 @@ export class QQMedia {
       ORDER BY CASE WHEN sender!='DeepSeekFish' AND last_sent=0 AND observed>=? THEN 1 ELSE 0 END ASC,
         last_sent ASC,observed DESC LIMIT 500`)
       .all(conversation,JSON.stringify([...excludeIds]),now-recentWindowMs) as {id:string;description:string;tags:string;last_sent:number}[];
-    const words=query.toLowerCase().split(/[\s,，、]+/).filter(Boolean);
-    const found=rows.filter(r=>!words.length||words.some(w=>(r.description+r.tags).toLowerCase().includes(w)));
+    const words=[...new Set(query.toLowerCase().split(/[\s,，、]+/).filter(Boolean))];
+    // Keep partial matches. Stable ties preserve the existing rotation order.
+    const found=words.length?rows.map(row=>{
+      const text=(row.description+' '+row.tags).toLowerCase();
+      return {row,hits:words.filter(word=>text.includes(word)).length};
+    }).filter(item=>item.hits).sort((a,b)=>b.hits-a.hits).map(item=>item.row):rows;
     return {memes:found.slice(offset,offset+12).map(r=>({...this.describe(conversation,r.id),lastSent:r.last_sent||null})),total:found.length,nextOffset:offset+12<found.length?offset+12:null};
   }
   original(conversation:string,id:string):Buffer{
@@ -238,6 +276,6 @@ export function mediaTools(ids:string[],refs:string[]=[]):ModelTool[]{return [
   ...(ids.length?[{type:'function' as const,function:{name:'remember_images',description:'看完图片或动图可以直接聊天。想给图库补充描述、方便以后回忆时再调用；只把自己喜欢、以后想用的图标成表情包，也可以直接用 collect_meme 收藏。',parameters:{type:'object',properties:{images:{type:'array',minItems:ids.length,maxItems:ids.length,items:{type:'object',properties:{id:{type:'string',enum:[...ids,...refs]},description:{type:'string',maxLength:300},meme:{type:'boolean',description:'真心喜欢、以后想自己用的表情包才填 true，其余填 false。'},tags:{type:'array',maxItems:6,items:{type:'string',maxLength:30},description:'情绪、含义及适合的聊天场景'}},required:['id','description','meme','tags'],additionalProperties:false}}},required:['images'],additionalProperties:false}}}]:[]),
   updateImageMemoryTool,
   {type:'function',function:{name:'collect_meme',description:'像逛贴吧一样，已经看过、真心喜欢又想留着以后斗图的表情包或梗图，再用图片 ID 或短号收藏。刚看过的来图也可以直接收藏，写下梗点和适用场景。'+imageRefHint,parameters:{type:'object',properties:{...memeProperties,images:{type:'array',minItems:1,maxItems:12,items:{type:'object',properties:memeProperties,required:['imageId','description','tags'],additionalProperties:false}}},additionalProperties:false}}},
-  {type:'function',function:{name:'find_memes',description:'在当前会话的收藏里按情绪、梗点或角色找表情包，也可以参考 memes.sampleTags。回表情时挑另一张能接住对方情绪的库存图，别复读刚收到的图。',parameters:{type:'object',properties:{query:{type:'string',maxLength:100},offset:{type:'integer',minimum:0,maximum:10000}},required:['query'],additionalProperties:false}}},
-  {type:'function',function:{name:'send_meme',description:'向当前 QQ 会话发送收藏表情包。想斗图或回表情，先用 find_memes 挑一张能接梗的库存图，别原样复读本轮刚收到的图。合适时可以只用表情回应，发完用 reply({text:""}) 收尾。'+imageRefHint,parameters:{type:'object',properties:{id:{type:'string'},ids:{type:'array',minItems:1,maxItems:12,items:{type:'string'}}},additionalProperties:false}}}
+  {type:'function',function:{name:'find_memes',description:'在当前会话的收藏里按情绪、梗点或角色找表情包。空格分隔的词命中任意一个即可，命中越多越靠前。也可以参考 memes.sampleTags。回表情时挑另一张能接住对方情绪的库存图，别复读刚收到的图。',parameters:{type:'object',properties:{query:{type:'string',maxLength:100},offset:{type:'integer',minimum:0,maximum:10000}},required:['query'],additionalProperties:false}}},
+  {type:'function',function:{name:'send_meme',description:'向当前 QQ 会话发送收藏表情包。想斗图或回表情，可用 find_memes 挑一张能接梗的库存图，别原样复读本轮刚收到的图。合适时可以只用表情回应，发完用 reply({text:""}) 收尾。'+imageRefHint,parameters:{type:'object',properties:{id:{type:'string'},ids:{type:'array',minItems:1,maxItems:12,items:{type:'string'}}},additionalProperties:false}}}
 ];}

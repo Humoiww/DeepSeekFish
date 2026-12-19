@@ -43,7 +43,7 @@
   const messageActions=new Set(['reply','send_message','send_image','send_file','send_meme','report_tieba_conflict']);
   const publicationActions=new Set(['publish_tieba','publish_qzone']);
   const timelineToolNames={get_tieba_replies:'查看贴吧回复',get_tieba_account:'查看贴吧账号',get_tieba_sections:'查看贴吧分区',
-    check_tieba_publication:'复查贴吧发言',send_file:'发送文件',request_development:'交给 Neon小猫处理',activity_chain_start:'建立连续任务链',
+    check_tieba_publication:'复查贴吧发言',send_file:'发送文件',request_development:'联系开发搭档',activity_chain_start:'建立连续任务链',
     get_person:'读取 QQ 资料',get_qzone:'访问 QQ 空间',read_qq_quote:'查看 QQ 引用',download_qq_attachment:'下载 QQ 附件',view_qq_attachment:'查看 QQ 附件',
     activity_chain_status:'查询自己的任务链',video_watch_next:'观看视频',video_inspect_frame:'查看视频画面细节',
     sing_original:'生成原唱',sing_cover:'生成翻唱',sing_status:'查询唱歌进度',send_song:'发送歌曲',
@@ -314,7 +314,7 @@
     for(const task of development){
       const progress=stoppingDevelopment.has(task.id)?'正在打断':
         ({code:task.codexStep||'正在开发',candidate:'候选编译',deploy:'部署切换',live:'上线核对'}[task.phase]??task.phase);
-      rows.push(item(task.goal||'Neon / Codex',progress,()=>{
+      rows.push(item(task.goal||'Astra / Neon',progress,()=>{
         $('activity-dialog').close();
         $('neon-button').click();
       },canStop(task)?{taskId:task.id}:null));

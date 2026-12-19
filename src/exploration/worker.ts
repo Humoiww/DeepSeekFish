@@ -27,6 +27,8 @@ import {presentForwardEmoticons} from '../qq/media.js';
 import {formatEncounterHint} from '../memory/external-people.js';
 import {extractTiebaReadQuery,recallPublicActionMemories,recentSelfActions} from './action-memory.js';
 import {recallExperiences} from '../memory/self-experiences.js';
+import {PersonalPlans} from '../memory/personal-plans.js';
+import {ReplyMemory} from './reply-memory.js';
 
 /** Search expression data, never notification routing keys or reply hints. */
 export function explorationCorpusQuery(notification:unknown){
@@ -193,15 +195,17 @@ export class ExplorationWorker{
    this.prune();state='running';save();
    await capabilities.prepare();
    self=capabilities.self;
+   const replies=capabilities.autonomous&&cfg().search?new ReplyMemory(this.state.store,run.owner):undefined;
+   replies?.observe('inbox',notification);
+   const plans=capabilities.autonomous?new PersonalPlans(this.state.store,run.owner,'explore'):undefined;
    const corpusPrivacy=new PromptNumberGuard(messages,this.state.store,true,actionAccounts());
    // Reuse an already accounted reference when reopening the same text.
    const corpusMatches=new Map<string,string>();
    const matchCorpus=(query:string)=>{
-    const previous=corpusMatches.get(query);
-    if(previous)return previous;
+    if(corpusMatches.has(query))return corpusMatches.get(query)!;
     try{
      const reference=corpus.reference(corpusContext,query,corpusPrivacy);
-     if(reference)corpusMatches.set(query,reference);
+     corpusMatches.set(query,reference);
      return reference;
     }catch(e){trace.push({phase:'corpus-reference',diagnostic:errorDiagnostic(e)});return '';}
    };
@@ -248,6 +252,18 @@ export class ExplorationWorker{
     // Build a fresh request suffix, never append it to saved dialogue. Native
     // assistant/tool pairs remain intact and the guidance never accumulates.
     const corpusMessages:ChatMessage[]=[];
+    if(!closing&&plans){
+     const guidance=notification?
+      '接梗可以挑个别人没注意的细节，或说说自己的偏好。不顺着起哄也能好玩。遇到套话、拱火、让你照念或认领陌生经历，别接前提。':
+      '这是自己的时间。可以沿着上次的好奇心试一小步，也可以开新坑。真有新发现、踩坑或改观，想让主人也知道时就用 send_message 讲个具体细节和你的反应。别复述日报或反复报同一进度，不想发也行。';
+     corpusMessages.push({role:'system',content:guidance+' 想接着追的兴趣、小目标和有理由的看法用 personal_plan 保存或更新。下一步还没发生，别当成经历。'});
+     try{
+      const hint=plans.hint(experienceTopic,now,!notification);
+      if(hint)corpusMessages.push({role:'system',content:hint});
+     }catch(e){trace.push({phase:'plan-recall',diagnostic:errorDiagnostic(e)});}
+     const prior=replies?.hint(now,actionAccounts());
+     if(prior)corpusMessages.push({role:'system',content:prior});
+    }
     const remembered=recallExperience(experienceTopic);
     const actionMemoryReference=experienceTopic?recallActions(experienceTopic,remembered?.items.flatMap(item=>item.sources)??[],
      remembered?.items.map(item=>item.title)??[]):'';
@@ -286,7 +302,8 @@ export class ExplorationWorker{
         if(seen.has(call.id))throw new FishError('DUPLICATE_TOOL_CALL');seen.add(call.id);
         if(!offered.some(tool=>tool.function.name===call.function.name))throw new FishError('TOOL_NOT_ALLOWED');
         args=toolArgs(call.function.arguments);privacy.publication(call.function.name,args);
-        const action=await capabilities.execute(call.function.name,args,call.id,privacy);
+        const skip=call.function.name==='publish_tieba'?replies?.check(args,this.now()):undefined;
+        const action=skip?{result:skip,parts:[],finish:false}:await capabilities.execute(call.function.name,args,call.id,privacy);
         result=call.function.name==='read_forward'?presentForwardEmoticons(action.result):action.result;parts=action.parts??[];
         if(Array.isArray(result?.externalPeople?.people)&&['browse_page','get_tieba_replies','get_tieba_mentions'].includes(call.function.name)){
           const {externalPeople,...read}=result;
@@ -294,6 +311,12 @@ export class ExplorationWorker{
           result=read;
         }
         readQuery=extractTiebaReadQuery(call.function.name,result)||readQuery;
+        if(call.function.name==='get_tieba_replies'&&Array.isArray(result?.replies))for(const reply of result.replies){
+          if(reply?.isNew!==true||typeof reply.id!=='string'||!reply.id||typeof reply.text!=='string')continue;
+          const replyKey='tieba:reply:'+reply.id;
+          try{corpus.observeFeedback({...corpusContext,contextId:replyKey,accounts:actionAccounts()},reply.text,false,replyKey);}
+          catch(e){trace.push({phase:'tieba-corpus-feedback',diagnostic:errorDiagnostic(e)});}
+        }
         if(['collect_meme','update_image_memory'].includes(call.function.name)&&actionState(result)!=='failed'){
           const {memes}=this.services.media.context(group);
           if(memes.count>0)dynamicContext.memes=memes;else delete dynamicContext.memes;
@@ -304,13 +327,17 @@ export class ExplorationWorker{
         if(result?.pending===true&&['sing_original','sing_cover','sing_status'].includes(call.function.name))lastSingingRound=round;
         if(call.function.name==='publish_tieba'&&tiebaPublicationAccepted(result))try{
           const id=typeof result.requestId==='string'?result.requestId:capabilities.publicationRequestId(args,call.id);
-          recordTiebaKaomoji(this.state.store,id,[args.title,args.content].filter(value=>typeof value==='string').join('\n'),result);
+          const posted=[args.title,args.content].filter(value=>typeof value==='string').join('\n');
+          try{corpus.recordUse({...corpusContext,contextId:id},posted,id,run.id);}
+          catch(e){trace.push({phase:'tieba-corpus-use',diagnostic:errorDiagnostic(e)});}
+          recordTiebaKaomoji(this.state.store,id,posted,result);
           personaMessage={role:'system',content:personalityPrompt(root,{excludeKaomoji:tiebaKaomojiHint(this.state.store).excludeKaomoji})};
         }catch(e){trace.push({phase:'tieba-kaomoji',diagnostic:errorDiagnostic(e)});}
         if(!result?.skipped&&actionState(result)!=='failed')recovered=true;
         if(action.finish){finished=true;note=result.note??'';}
       }catch(e){if(isPromptNumberBlocked(e))args=undefined;result=toolFailure(e,call.function.name);diagnostic=errorDiagnostic(e);}
       feedback.record(call.function.name,result);this.state.observation(run.id,step++,call.function.name,args??{},result);
+      replies?.observe(call.function.name,result);
       trace.push({tool:call.function.name,callId:call.id,result,startedAt,finishedAt:this.now(),diagnostic,diagnostics:capabilities.takeDiagnostics()});messages.push(context.result(call.function.name,call.id,result,round,parts));save();
       if(finished)break;
     }
@@ -320,7 +347,7 @@ export class ExplorationWorker{
     if(readQuery){
      corpusTopic=readQuery;
      experienceTopic=readQuery;
-     corpusReference=matchCorpus(readQuery)||corpusReference;
+     corpusReference=matchCorpus(readQuery);
     }
     if(recovered){
       textOnly=0;

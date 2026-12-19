@@ -17,7 +17,7 @@ export function bridgeText(value:unknown,limit=2400){
   .replace(new RegExp('(["\']?'+secret+'["\']?\\s*(?:[:=]|\\s)\\s*)(?:"[^"\\r\\n]*"|\'[^\'\\r\\n]*\'|[^\\s,;]+)','gi'),'$1[凭据省略]')
   .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|ya29\.[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]+|sk-[A-Za-z0-9_-]+)\b/g,'[凭据省略]')
   .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/g,'$1[凭据省略]@')
-  .replace(/\b[A-Za-z0-9_+/=-]{36,}\b/g,word=>/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(word)||/^[a-f0-9]{40}$/.test(word)||sourcePath.test(word)?word:'[长凭据或二进制省略]')
+  .replace(/\b[A-Za-z0-9_+/=-]{36,}\b/g,word=>/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(word)||/^[a-f0-9]{40}$/.test(word)||/^whalechan-reference-[a-f0-9]{16}$/.test(word)||sourcePath.test(word)?word:'[长凭据或二进制省略]')
   .slice(0,limit);
 }
 
@@ -57,11 +57,40 @@ function agyEvents(row:any){
  return [];
 }
 
-function codexEvents(row:any):BridgeEvent[]{
+function astraMessage(at:number|undefined,role:string,text:string):BridgeEvent[]{
+ if(role==='user'){
+  if(/^这是本轮 Windows 作业回执/.test(text))return [event(at,'bridge','Windows 作业回执',text.split('\n').at(-1))];
+  const json=text.trim().split('\n').at(-1)!;
+  try{
+   const data=JSON.parse(json);
+   if(typeof data?.ownerMessage==='string'){
+    const owners=[data,...(Array.isArray(data.supplements)?data.supplements:[])];
+    return owners.filter(item=>typeof item?.ownerMessage==='string').map(item=>event(at,'owner','主人消息',item.ownerMessage));
+   }
+  }catch{/* Native chat input is plain text. */}
+  return [event(at,'user','对话输入',text)];
+ }
+ try{
+  const result=JSON.parse(text);
+  if(result?.action==='run'||result?.action==='gpu_run')return [event(at,'tool','Windows 作业',result.program)];
+  if(typeof result?.reply==='string'&&(result.action||result.status))text=result.reply;
+ }catch{/* Ordinary answer. */}
+ return [event(at,'astra','Astra 回复',text)];
+}
+
+function codexEvents(row:any,astra=false):BridgeEvent[]{
  if(!row||typeof row!=='object')return [];
  const at=time(row.timestamp),p=row.payload??row;
  const item=p.item??(row.type==='item.started'||row.type==='item.completed'?row.item:undefined);
  const kind=item?.type?.toLowerCase().replace(/_/g,'');
+ // Native rollouts include both item_completed and the canonical response_item.
+ if(astra&&row.type==='event_msg'&&['usermessage','agentmessage','reasoning'].includes(kind))return [];
+ if(kind==='dynamictoolcall'){
+  const tool=bridgeText(item.tool,80);
+  if(!tool?.startsWith('windows_')||row.type!=='item.started')return [];
+  return [event(at,'tool','调用 '+tool)];
+ }
+ if(astra&&kind==='agentmessage'&&typeof item.text==='string')return astraMessage(at,'assistant',item.text);
  if(kind==='commandexecution'){
   const name=row.type==='item.started'?'开始执行命令':'执行命令';
   const command=bridgeText(item.command,900),output=bridgeText(item.aggregatedOutput??item.aggregated_output,1400);
@@ -78,17 +107,30 @@ function codexEvents(row:any):BridgeEvent[]{
  if(p.type==='message'&&['user','assistant'].includes(p.role)){
   const content=contentText(p.content);
   if(content&&!/^<(?:environment_context|permissions instructions|skills_instructions)>/.test(content.trim())){
+   if(astra)return astraMessage(at,p.role,content);
    return [event(at,p.role,p.role==='user'?'任务输入':'答复',content)];
   }
  }
+ if(astra&&p.type==='task_complete')return [];
+ if(astra&&p.type==='function_call_output'){
+  const output=contentText(p.output);
+  if(!output?.startsWith('{'))return [];
+  try{
+   const data=JSON.parse(output);
+   if(data?.jobId||data?.path||data?.saved||data?.cancelRequested||data?.error)
+    return [event(at,'bridge','工作区回执',{path:data.path,jobId:data.jobId,status:data.status,exitCode:data.exitCode,saved:data.saved,error:data.error})];
+  }catch{/* Skip non-JSON native tool outputs. */}
+  return [];
+ }
  if(p.type==='task_complete')return [event(at,'assistant','最终答复',p.last_agent_message)];
  if(p.type==='function_call'||p.type==='custom_tool_call'){
+  if(astra)return [event(at,'tool','调用 '+(bridgeText(p.name,100)??'工具'))];
   return [event(at,'tool','调用 '+(bridgeText(p.name,100)??'工具'),p.arguments??(p.name==='apply_patch'?undefined:p.input))];
  }
  return [];
 }
 
-export function liveCodexEvents(row:unknown){return codexEvents(row).filter(item=>item.role==='tool'||item.role==='assistant');}
+export function liveCodexEvents(row:unknown,astra=false){return codexEvents(row,astra).filter(item=>['tool','assistant','astra'].includes(item.role));}
 
 type Entry={info:BridgeRecordSummary;root:string;file:string};
 const agyMarker=/^(?:\/plan )?DeepSeekFish bridge task ([a-f0-9-]{36})\r?$/m;
@@ -151,20 +193,22 @@ export class BridgeRecords{
     const file=safePath(root,relative),stat=fs.lstatSync(file,{throwIfNoEntry:false});
     if(!stat?.isFile()||stat.nlink!==1)return;
     let taskId=root!==this.root&&kind!=='patch'?recordTask(file,kind,path.join(this.root,'workspaces')):undefined;
-    let updatedAt=stat.mtimeMs;
+    let updatedAt=stat.mtimeMs,target:BridgeRecordSummary['target'];
     if(kind!=='patch'){
      const receipt=folder(evidenceName(kind,id));
      const evidence=fs.lstatSync(receipt,{throwIfNoEntry:false});
      if(evidence?.isFile()&&evidence.nlink===1){
       updatedAt=Math.max(updatedAt,evidence.mtimeMs);
       if(kind==='codex'&&!taskId){
-       const bound=JSON.parse(readWindow(receipt,60000,0).parts[0])?.taskId;
+       const saved=JSON.parse(readWindow(receipt,60000,0).parts[0]);
+       const bound=saved?.taskId;
+       target=saved?.target==='astra'?'astra':'neon';
        if(typeof bound==='string'&&taskIdPattern.test(bound))taskId=bound;
       }
      }
     }
     if(root!==this.root&&!taskId)return;
-    records.push({root,file:relative,info:{kind,id,updatedAt,bytes:stat.size,taskId}});
+    records.push({root,file:relative,info:{kind,id,updatedAt,bytes:stat.size,taskId,target}});
    }catch{/* Ignore a disappeared or linked session. */}
   };
   if(kind==='agy'){
@@ -178,6 +222,10 @@ export class BridgeRecords{
    };
    visit(this.root,'agy-sessions/brain');
    if(this.native.agy&&fs.lstatSync(this.native.agy,{throwIfNoEntry:false})?.isDirectory())visit(this.native.agy,'');
+   for(const entry of dirs(folder('verification'))){
+    const id=/^agy-([a-f0-9-]+)\.json$/.exec(entry.name)?.[1];
+    if(entry.isFile()&&id&&taskIdPattern.test(id)&&!records.some(record=>record.info.id===id))add(id,evidenceName(kind,id));
+   }
   }else if(kind==='codex'){
    const visit=(root:string,relative:string,depth:number)=>{
     for(const entry of dirs(relative?safePath(root,relative):root).sort((a,b)=>b.name.localeCompare(a.name))){
@@ -232,7 +280,7 @@ export class BridgeRecords{
   const entry=this.entries(kind).find(item=>item.info.id===id);
   if(!entry)return;
   const record={...entry.info};
-  const {parts,truncated}=readWindow(safePath(entry.root,entry.file),kind==='patch'?32000:64000,kind==='patch'?0:450000);
+  const {parts,truncated}=readWindow(safePath(entry.root,entry.file),kind==='patch'?32000:64000,kind==='patch'?0:record.target==='astra'?8*1024*1024:450000);
   if(kind==='patch')return {ok:true,record:{...record,taskId:id},steps:[],patch:bridgeText(parts[0],32000)??'',truncated};
   const steps:BridgeEvent[]=[];
   for(const line of parts.join('\n').split('\n')){
@@ -246,7 +294,7 @@ export class BridgeRecords{
       /\/workspaces\/([a-f0-9-]{36})(?:\/|$)/.exec(source)?.[1];
      if(candidate&&taskIdPattern.test(candidate))record.taskId=candidate;
     }
-    steps.push(...(kind==='agy'?agyEvents(row):codexEvents(row)));
+    steps.push(...(kind==='agy'?agyEvents(row):codexEvents(row,record.target==='astra')));
    }catch{/* An unfinished JSONL line is not a complete event. */}
   }
   {
@@ -260,6 +308,10 @@ export class BridgeRecords{
    }catch{/* Older sessions may have no bridge-side evidence. */}
   }
   const limited=steps.length>55?[...steps.slice(0,5),...steps.slice(-50)]:steps;
+  if(record.target==='astra'){
+   const latest=steps.findLast(step=>step.role==='owner');
+   if(latest&&!limited.includes(latest))limited.splice(5,1,latest);
+  }
   const result:BridgeRecord={ok:true,record,steps:limited,truncated:truncated||steps.length>limited.length};
   while(Buffer.byteLength(JSON.stringify(result))>maxRecordBytes&&limited.length>5){
    limited.splice(5,1);

@@ -90,13 +90,13 @@ export async function dailyQzoneAgent<T>(o:Options<T>):Promise<T>{
       if(!offered||!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!Object.hasOwn(offered.function.parameters.properties as any,k)))throw new FishError('INVALID_TOOL_ARGS');
       const name=call.function.name;
       privacy.publication(name,args);
-      if(name==='list_images')result=library.list('private:'+o.owner,o.owner,args.source??'all',args.offset??0);
+      if(name==='list_images')result=library.list('private:'+o.owner,o.owner,args.source??'all',args.offset??0,args.query);
       else if(name==='view_images'){
        const viewed=library.view('private:'+o.owner,o.owner,args.imageIds);result={images:viewed.images.map(({data,...i}:any)=>i)};
        parts=viewed.images.flatMap(i=>[{type:'text' as const,text:JSON.stringify({imageId:i.id,label:i.label})},{type:'image_url' as const,image_url:{url:'data:'+i.mime+';base64,'+i.data,detail:'high' as const}}]);
       }else if(name==='generate_image'){
-       const {referenceIds,plan,referenceNotes}=imageToolPlan(args),m=message();
-       const image=await o.images.generate(m,plan,cfg().codexTimeoutMs,o.signal,referenceIds,{referenceNotes});
+       const {referenceIds,plan,referenceNotes,withoutReference}=imageToolPlan(args),m=message();
+       const image=await o.images.generate(m,plan,cfg().codexTimeoutMs,o.signal,referenceIds,{referenceNotes,withoutReference});
        if(image.ok===false){
         result=image;
        }else{

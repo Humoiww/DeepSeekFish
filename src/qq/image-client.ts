@@ -1,4 +1,5 @@
 import {matchesResolvedImageRef} from './image-ref.js';
+import {setTimeout as delay} from 'node:timers/promises';
 import { request } from 'node:http';
 import { safePath } from '../paths.js';
 import { FishError,type Message } from '../types.js';
@@ -28,15 +29,25 @@ export class QQImageClient {
     });
   }
   status(message:Message,signal?:AbortSignal){return this.call({op:'status',conversation:message.group,user:message.user},20000,signal);}
-  list(message:Message,source:ImageSource='all',offset=0,signal?:AbortSignal){return this.call({op:'list',conversation:message.group,user:message.user,source,offset},20000,signal);}
+  list(message:Message,source:ImageSource='all',offset=0,signal?:AbortSignal,query?:string){return this.call({op:'list',conversation:message.group,user:message.user,source,offset,query},20000,signal);}
   view(message:Message,imageIds:string[],signal?:AbortSignal){return this.call({op:'view',conversation:message.group,user:message.user,referenceIds:imageIds},20000,signal,18000000);}
+  async importWorkspace(owner:string,path:string,signal:AbortSignal,sha256?:string):Promise<{id:string;ref:string;label:string;source:'workspace';alreadyInLibrary:boolean}>{
+    const body={op:'workspace_image',conversation:'private:'+owner,user:owner,path,sha256};
+    try{return await this.call(body,110000,signal);}
+    catch(error){
+      signal.throwIfAborted();
+      if(!(error instanceof FishError)||error.code!=='QQ_IMAGE_BROKER_UNAVAILABLE')throw error;
+      await delay(500,undefined,{signal});
+      return this.call(body,110000,signal);
+    }
+  }
   listFiles(message:Message,offset=0,signal?:AbortSignal){return this.call({op:'files',conversation:message.group,user:message.user,offset},20000,signal);}
   async resolveFile(message:Message,fileId:string,signal?:AbortSignal):Promise<CatalogFile>{
     const file=await this.call({op:'file',conversation:message.group,user:message.user,fileId},20000,signal);
     if(!matchesResolvedImageRef(fileId,file))throw new FishError('FILE_NOT_AVAILABLE');catalogPath(this.root,file);return file;
   }
   generate(message:Message,plan:Partial<ImagePlan>,timeout:number,signal?:AbortSignal,referenceIds:string[]=[],options?:ImageRequestText){
-    return this.call({op:'image',conversation:message.group,user:message.user,messageId:message.id,request:message.text,plan,referenceIds,referenceNotes:options?.referenceNotes,context:options?.context},timeout+45000,signal);
+    return this.call({op:'image',conversation:message.group,user:message.user,messageId:message.id,request:message.text,plan,referenceIds,withoutReference:options?.withoutReference,referenceNotes:options?.referenceNotes,context:options?.context},timeout+45000,signal);
   }
   async inspectVision(conversation:string,user:string,images:VisionImage[],hint?:string,signal?:AbortSignal):Promise<VisionResult[]>{
     const result=await this.call({op:'vision',conversation,user,images:images.map(({bytes,mime,label})=>({base64:bytes.toString('base64'),mime,label})),hint},105000,signal,262144);

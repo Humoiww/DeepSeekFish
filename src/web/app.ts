@@ -41,7 +41,8 @@ import {Corpus} from '../memory/corpus.js';
 import {privateQQNumbers} from '../agent/prompt-numbers.js';
 import { ActivityHistory,corpusReplyCandidates,corpusTiebaReply } from './activity.js';
 import {activityChainActive,interruptActivityChains} from '../qq/activity-chain.js';
-import {developmentDashboard,developmentRecord,readAgyQuota,requestAgyQuotaRefresh,requestDevelopmentInterrupt,requestConversationReset} from '../development/bridge-view.js';
+import {developmentDashboard,developmentRecord,readAgyQuota,requestAgyQuotaRefresh,requestDevelopmentInterrupt,requestConversationReset,
+ requestNeonConfigUpdate,requestNeonConfigTest,requestNeonModels} from '../development/bridge-view.js';
 import {DeepSeekBalance} from './deepseek-balance.js';
 import {OpenCodeQuota} from './opencode-quota.js';
 import {bilibiliVideoPanel} from './bilibili-video.js';
@@ -52,6 +53,7 @@ import {OpenCodeCatalog,mockProviderMode} from '../provider/opencode.js';
 import {traceModel} from '../agent/model-trace.js';
 import {diagnosticSafe,errorDiagnostic} from '../diagnostics.js';
 import { PROJECT_TIMEZONE } from '../time.js';
+import {replyProblem,type ReplyFilter} from '../tieba/queue.js';
 import {TiebaAccountClient} from '../tieba/client.js';
 import {tiebaTarget} from '../search/tieba.js';
 import {tiebaSectionSettings,saveTiebaSectionSettings} from '../tieba/section-settings.js';
@@ -75,15 +77,17 @@ const tools=[tool('list_files','列出当前会话工作区内的文件'),
 export function createTiebaDismissals(store:Store){
   store.db.exec('CREATE TABLE IF NOT EXISTS tieba_dismissed_issues(request_id TEXT PRIMARY KEY,dismissed_at INTEGER NOT NULL)');
   const watermark=()=>Number(store.getMeta('tieba:dismissed-all-at')??0);
-  const problem=(item:any)=>!['running','queued','cleaning'].includes(item?.state)&&
-    !(item?.result?.publicVerified||item?.result?.published||item?.result?.visibility==='public'||item?.result?.outcome==='public')&&
-    !!(item?.result?.error||['challenge','failed','unknown','removed','interrupted','timeout'].includes(item?.result?.outcome));
+  function filter(mode:string):ReplyFilter{
+    if(mode!=='all'&&mode!=='dismissed'&&mode!=='attention')throw new FishError('TIEBA_INPUT_INVALID');
+    const rows=store.db.prepare('SELECT request_id,dismissed_at FROM tieba_dismissed_issues').all();
+    return {mode,watermark:watermark(),overrides:rows.map(r=>[String(r.request_id),Number(r.dismissed_at)>0])};
+  }
   function annotate(item:any){
     if(!item)return item;
     const requestId=item.metadata?.requestId??item.requestId??item.result?.requestId??item.id;
     const explicit=typeof requestId==='string'?store.db.prepare('SELECT dismissed_at FROM tieba_dismissed_issues WHERE request_id=?').get(requestId) as {dismissed_at:number}|undefined:undefined;
     const at=Math.max(item.createdAt??item.created??item.startedAt??0,item.finishedAt??0,item.updatedAt??0,item.at??0);
-    const isProblem=problem(item),dismissed=explicit?explicit.dismissed_at>0:isProblem&&at>0&&at<=watermark();
+    const isProblem=replyProblem(item),dismissed=explicit?explicit.dismissed_at>0:isProblem&&at>0&&at<=watermark();
     return {...item,problem:isProblem,dismissed};
   }
   function queue(data:any){
@@ -131,7 +135,7 @@ export function createTiebaDismissals(store:Store){
     });
     return {ok:true,...(all?{all:true,dismissedAllAt:at}:{requestId:b.requestId,dismissed:b.restore!==true})};
   }
-  return {queue,status,attempt,dismiss};
+  return {queue,status,attempt,dismiss,filter};
 }
 
 export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imageRunner?:ImageRunner,quotaReader?:QuotaReader,publicReader:PublicReader=readPublic,tieba=new TiebaAccountClient(),askClient?:AskClient){
@@ -140,33 +144,9 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
   const budgetStore=new Store(root,mock?'webui-mock-budget.sqlite':'fish.sqlite');
   const tiebaDismissals=createTiebaDismissals(store);
   const tiebaAttempt=()=>JSON.parse(budgetStore.getMeta('tieba:last-attempt')??'null');
-  let replyHistory:{key:string;until:number;completed:any[]}|undefined;
-  async function tiebaReplyQueue(offset:number,activeOnly:boolean,selectedId:string|undefined,filter:string){
-    const first=await tieba.replyQueue(0,activeOnly,selectedId);
-    if(first.view!=='replies')return tiebaDismissals.queue(first);
-    const key=JSON.stringify([first.counts.completed,first.completed]);
-    let completed=[...first.completed],page=first;
-    // Filter before paginating, so ignored records on older pages remain
-    // reachable and the filter counts describe the entire reply queue.
-    if(!activeOnly){
-      if(replyHistory?.key===key&&replyHistory.until>Date.now())completed=[...replyHistory.completed];
-      else{
-        while(page.hasMore&&page.limit>0&&page.offset+page.limit<=100000){
-          const next=await tieba.replyQueue(page.offset+page.limit);
-          if(next.offset<=page.offset)break;
-          completed.push(...next.completed);page=next;
-        }
-        // Refresh the head each poll; avoid rereading every historical page
-        // on each 2.5-second UI refresh. Old-page edits refresh within 10s.
-        replyHistory={key,until:Date.now()+10000,completed};
-      }
-      if(first.selected)completed=completed.map(i=>i.id===first.selected.id?first.selected:i);
-    }
-    const annotated=tiebaDismissals.queue({...first,completed});
-    const matches=(i:any)=>filter==='dismissed'?i.dismissed:!i.dismissed&&(filter!=='attention'||i.problem);
-    const finished=annotated.completed.filter(matches),limit=first.limit;
-    return {...annotated,active:annotated.active.filter(matches),completed:finished.slice(offset,offset+limit),
-      counts:{...first.counts,totalCompleted:first.counts.completed,completed:finished.length},offset,limit,hasMore:offset+limit<finished.length};
+  // A single page request, including filtered counts. Never walk earlier pages.
+  function tiebaReplyQueue(offset:number,activeOnly:boolean,selectedId:string|undefined,filter:string){
+    return tieba.replyQueue(offset,activeOnly,selectedId,tiebaDismissals.filter(filter));
   }
   const affect=new Affect(budgetStore);
   const activity=new ActivityHistory(root,store,budgetStore);
@@ -470,10 +450,25 @@ export function createWebApp(root:string,mock=false,http:typeof fetch=fetch,imag
     activity:(params:URLSearchParams,signal?:AbortSignal)=>activity.list(params,signal),activityDetail:(id:unknown)=>corpusActivity(id),activityImage:(id:unknown)=>activity.image(id),
     neon:()=>developmentDashboard(root,boundDevelopmentOwner(root)),
     neonRecord:(kind:unknown,id:unknown)=>developmentRecord(root,kind,id),
+    neonConfig:(input:unknown)=>{
+      const {bridge,busy}=developmentDashboard(root,boundDevelopmentOwner(root),false);
+      if(!bridge?.backend)throw new FishError('DEV_AGY_BRIDGE_UNAVAILABLE');
+      if(busy)throw new FishError('DEV_AGY_BUSY');
+      return requestNeonConfigUpdate(root,input);
+    },
+    neonConfigTest:(input:unknown)=>{
+      if(!developmentDashboard(root,boundDevelopmentOwner(root),false).bridge?.backend)throw new FishError('DEV_AGY_BRIDGE_UNAVAILABLE');
+      return requestNeonConfigTest(root,input);
+    },
+    neonModels:(input:unknown)=>{
+      if(!developmentDashboard(root,boundDevelopmentOwner(root),false).bridge?.backend)throw new FishError('DEV_AGY_BRIDGE_UNAVAILABLE');
+      return requestNeonModels(root,input);
+    },
     neonResetConversation:(input:Record<string,unknown>)=>{
-      if(Object.keys(input).length)throw new FishError('INVALID_TOOL_ARGS');
+      const target=input.target??'neon';
+      if(Object.keys(input).some(k=>k!=='target')||target!=='astra'&&target!=='neon')throw new FishError('INVALID_TOOL_ARGS');
       if(!developmentDashboard(root,boundDevelopmentOwner(root),false).bridge)throw new FishError('DEV_AGY_BRIDGE_UNAVAILABLE');
-      return requestConversationReset(root);
+      return requestConversationReset(root,target);
     },
     neonInterrupt:(input:Record<string,unknown>)=>{
       if(Object.keys(input).some(key=>key!=='taskId'))throw new FishError('INVALID_TOOL_ARGS');

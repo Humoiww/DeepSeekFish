@@ -12,8 +12,10 @@ import {
 } from './protocol.js';
 import {videoFunctions,waitsForInteractiveVideoReceipt} from './video-protocol.js';
 import {singFunctions} from './sing-protocol.js';
-import {boundedInteger,devFunctions,devOwner,devWritablePath} from './dev-protocol.js';
+import {videoStudioFunctions} from './video-studio-protocol.js';
+import {boundedInteger,devFunctions,devOwner,devWritablePath,imageReadArgs} from './dev-protocol.js';
 import {WorkspaceQueue} from './queue.js';
+import {queueOutputAccess} from './output-access.js';
 
 const digest=(text:string)=>createHash('sha256').update(text).digest();
 const compatibleTimeout=60_000;
@@ -104,8 +106,8 @@ function waitForReceipt(events:EventEmitter,id:string,response:ServerResponse,wa
 }
 
 export function workspaceBridge(queue:WorkspaceQueue,{
- peer,token,now=Date.now,shortWaitMs=1800,interactiveVideoWaitMs=8000,
-}:{peer:string;token:string;now?:()=>number;shortWaitMs?:number;interactiveVideoWaitMs?:number}){
+ peer,token,outputAccess=false,now=Date.now,shortWaitMs=1800,interactiveVideoWaitMs=8000,studioRenderWaitMs=15000,studioTransferWaitMs=8000,
+}:{peer:string;token:string;outputAccess?:boolean;now?:()=>number;shortWaitMs?:number;interactiveVideoWaitMs?:number;studioRenderWaitMs?:number;studioTransferWaitMs?:number}){
  const expected=digest('Bearer '+token);
  let lastWorkerPoll:number|undefined;
  let workerCapabilities:FunctionName[]=[];
@@ -131,7 +133,10 @@ export function workspaceBridge(queue:WorkspaceQueue,{
    claimableCapabilities=state.claimable;
    workerInfo=state.workerInfo;
    const claimed=queue.claim(claimableCapabilities);
-   if(claimed)return json(response,200,claimed);
+   if(claimed){
+    if(claimed.function==='dev.exec'||claimed.function==='dev.gpu_run')events.emit('progress:'+claimed.jobId);
+    return json(response,200,claimed);
+   }
    response.writeHead(204,{'Cache-Control':'no-store'});
    response.end();
    return;
@@ -141,6 +146,7 @@ export function workspaceBridge(queue:WorkspaceQueue,{
    const {leaseToken,progress}=expectFields(await readJson(request,8192),['leaseToken','progress']);
    if(typeof leaseToken!=='string'||!jobIdPattern.test(leaseToken))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
    const lease=queue.heartbeat(heartbeat[1],leaseToken,progress);
+   if(progress!==undefined)events.emit('progress:'+heartbeat[1]);
    lastWorkerPoll=now();
    return json(response,200,{ok:true,...lease});
   }
@@ -151,7 +157,13 @@ export function workspaceBridge(queue:WorkspaceQueue,{
     throw new HttpProblem(400,'invalid_result','Send leaseToken and result.');
    }
    const receipt=queue.complete(match[1],leaseToken,result);
+   if(outputAccess&&workerCapabilities.includes('dev.exec')){
+    // A maintenance failure must not invalidate the original command receipt.
+    try{queueOutputAccess(queue,receipt);}
+    catch{console.warn('Could not queue Windows output access check',receipt.jobId);}
+   }
    events.emit(match[1]);
+   events.emit('progress:'+match[1]);
    return json(response,200,receipt);
   }
   throw new HttpProblem(404,'not_found','No route matches this request.');
@@ -163,23 +175,38 @@ export function workspaceBridge(queue:WorkspaceQueue,{
     capabilities:qqFunctions.filter(name=>workerCapabilities.includes(name)),progress:queue.progress({excludeOwner:devOwner})});
   }
   const route=request.url??'';
-  if(request.method!=='POST'||!['/v1/submit','/v1/status','/v1/video-submit','/v1/video-status','/v1/sing-submit','/v1/sing-status'].includes(route)){
+  if(request.method==='POST'&&route==='/v1/image-read'){
+   const {owner,requestId,args}=expectFields(await readJson(request),['owner','requestId','args']);
+   if(typeof owner!=='string'||!ownerPattern.test(owner)||typeof requestId!=='string'||!/^[a-f0-9]{64}$/.test(requestId))
+    throw new FishError('WINDOWS_WORKSPACE_NOT_ALLOWED');
+   // This local route cannot choose a function, issue a write or retrieve another queue's receipt.
+   const input=imageReadArgs(args),scope='gallery:'+owner;
+   if(!workerOnline('dev.blob'))throw new FishError('WINDOWS_WORKSPACE_OFFLINE');
+   const id=queue.submit(scope,requestId,'dev.blob',input);
+   const read=()=>queue.devReceipt(scope,id,workerOnline);
+   if(['queued','leased'].includes(read().status))await waitForReceipt(events,id,response,8000);
+   if(!response.destroyed)json(response,200,read());
+   return;
+  }
+  if(request.method!=='POST'||!['/v1/submit','/v1/status','/v1/video-submit','/v1/video-status','/v1/sing-submit','/v1/sing-status','/v1/studio-submit','/v1/studio-status'].includes(route)){
    throw new HttpProblem(404,'not_found','No local workspace route matches this request.');
   }
-  const video=route.startsWith('/v1/video-'),sing=route.startsWith('/v1/sing-'),submitting=route.endsWith('submit');
-  const keys=submitting?(video||sing?['owner','requestId','function','args']:['owner','requestId','args','page']):['owner','jobId'];
+  const studio=route.startsWith('/v1/studio-'),video=route.startsWith('/v1/video-'),sing=route.startsWith('/v1/sing-'),submitting=route.endsWith('submit');
+  const named=studio||video||sing;
+  const keys=submitting?(named?['owner','requestId','function','args']:['owner','requestId','args','page']):['owner','jobId'];
   const input=expectFields(await readJson(request),keys),owner=input.owner;
   if(typeof owner!=='string'||!ownerPattern.test(owner))throw new FishError('WINDOWS_WORKSPACE_NOT_ALLOWED');
-  const read=(id:string)=>sing?queue.singReceipt(owner,id,workerOnline()):video?queue.videoReceipt(owner,id,workerOnline()):queue.receipt(owner,id,workerOnline('workspace.fs'));
+  const read=(id:string)=>studio?queue.studioReceipt(owner,id,videoStudioFunctions.every(name=>workerOnline(name))):
+   sing?queue.singReceipt(owner,id,workerOnline()):video?queue.videoReceipt(owner,id,workerOnline()):queue.receipt(owner,id,workerOnline('workspace.fs'));
   if(!submitting){
    if(typeof input.jobId!=='string'||!jobIdPattern.test(input.jobId))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
    return json(response,200,read(input.jobId));
   }
   if(typeof input.requestId!=='string'||!/^[a-f0-9]{64}$/.test(input.requestId))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
-  const name=sing?singFunctions.find(name=>name===input.function):video?videoFunctions.find(name=>name===input.function):'workspace.fs';
+  const name=studio?videoStudioFunctions.find(name=>name===input.function):sing?singFunctions.find(name=>name===input.function):video?videoFunctions.find(name=>name===input.function):'workspace.fs';
   if(!name)throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
   let id:string;
-  if(video||sing){
+  if(named){
    id=queue.submit(owner,input.requestId,name,input.args);
   }else{
    const args=workspaceArgs(input.args);
@@ -187,11 +214,13 @@ export function workspaceBridge(queue:WorkspaceQueue,{
    id=queue.submit(owner,input.requestId,'workspace.fs',args,args.op==='read_text'?workspacePage(input.page):undefined);
   }
   const receipt=read(id);
-  const pending=video||sing?['queued','leased'].includes(String(receipt.status)):'pending' in receipt&&receipt.pending===true;
+  const pending=named?['queued','leased'].includes(String(receipt.status)):'pending' in receipt&&receipt.pending===true;
   if(!pending||!workerOnline(name)||('deliveryStatus' in receipt&&receipt.deliveryStatus==='unknown'))return json(response,200,receipt);
-  await waitForReceipt(events,id,response,waitsForInteractiveVideoReceipt(name)?interactiveVideoWaitMs:shortWaitMs);
+  const wait=studio?(name==='video_edit.render'?studioRenderWaitMs:studioTransferWaitMs):
+   waitsForInteractiveVideoReceipt(name)?interactiveVideoWaitMs:shortWaitMs;
+  await waitForReceipt(events,id,response,wait);
   if(!response.destroyed)json(response,200,read(id));
- },15_000);
+ },Math.max(15_000,studioRenderWaitMs+1000,studioTransferWaitMs+1000));
 
  const dev=http(async(request,response)=>{
   const route=request.url;
@@ -202,9 +231,18 @@ export function workspaceBridge(queue:WorkspaceQueue,{
   if(request.method!=='POST')throw new HttpProblem(404,'not_found','No development workspace route matches this request.');
   const read=(id:string)=>queue.devReceipt(devOwner,id,workerOnline);
   if(route==='/v1/dev/status'){
-   const {jobId}=expectFields(await readJson(request),['jobId']);
-   if(typeof jobId!=='string'||!jobIdPattern.test(jobId))throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
-   return json(response,200,read(jobId.toLowerCase()));
+   const {jobId,requestId,waitMs=0}=expectFields(await readJson(request),['jobId','requestId','waitMs']);
+   const wait=boundedInteger(waitMs,0,10_000);
+   const id=typeof jobId==='string'&&jobIdPattern.test(jobId)&&requestId===undefined?jobId.toLowerCase():
+    jobId===undefined&&typeof requestId==='string'&&/^[a-f0-9]{64}$/.test(requestId)?queue.devJobId(devOwner,requestId):undefined;
+   if(!id)throw new FishError('WINDOWS_WORKSPACE_INVALID_ARGS');
+   const receipt=read(id);
+   if(!wait||!['queued','leased'].includes(receipt.status))return json(response,200,receipt);
+   // Progress wakes only status subscribers, never a synchronous submit waiting for completion.
+   const execution=receipt.function==='dev.exec'||receipt.function==='dev.gpu_run';
+   await waitForReceipt(events,execution?'progress:'+id:id,response,wait);
+   if(!response.destroyed)json(response,200,read(id));
+   return;
   }
   if(route==='/v1/dev/jobs'){
    const {limit=20}=expectFields(await readJson(request),['limit']);
@@ -221,6 +259,10 @@ export function workspaceBridge(queue:WorkspaceQueue,{
     if(parsed.op==='move')devWritablePath(parsed.destination);
    }
    const id=queue.submit(devOwner,requestId,name,args);
+   if(name==='dev.cancel'&&object(args)&&typeof args.targetJobId==='string'){
+    events.emit(args.targetJobId);
+    events.emit('progress:'+args.targetJobId);
+   }
    const receipt=read(id);
    if(!wait||receipt.status==='succeeded'||receipt.status==='unknown')return json(response,200,receipt);
    await waitForReceipt(events,id,response,wait);
@@ -258,7 +300,7 @@ async function main(){
  const token=fs.readFileSync(path.join(credentials,'worker-token'),'utf8').trim();
  if(!/^[a-f0-9]{64}$/.test(token))throw new Error('Invalid Windows workspace worker token');
  const queue=new WorkspaceQueue(path.join(state,'jobs.sqlite'));
- const {local,remote,dev}=workspaceBridge(queue,{peer,token});
+ const {local,remote,dev}=workspaceBridge(queue,{peer,token,outputAccess:fds.dev!==undefined});
  const servers=fds.dev===undefined?[local,remote]:[local,remote,dev];
  const stop=async()=>{
   await Promise.all(servers.map(server=>new Promise<void>(resolve=>{

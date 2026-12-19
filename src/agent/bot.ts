@@ -1,5 +1,6 @@
 import {Corpus} from '../memory/corpus.js';
 import {recallExperiences,selfExperienceSettings} from '../memory/self-experiences.js';
+import {PersonalPlans,personalPlanTool} from '../memory/personal-plans.js';
 import { qqSpeakerLabel,type QQSpeakers } from '../qq/speaker.js';
 import {receivedAttachmentTools,type QQAttachments} from '../qq/received-attachments.js';
 import {QQVideoRenderer} from '../qq/video-render.js';
@@ -37,6 +38,8 @@ import { PersonMemory } from '../memory/people.js';
 import { qqResources,qqImageActivity } from '../qq/resources.js';
 import { qqChatTools,imageLibraryTools,fileTools,sendQQMessage } from '../qq/chat-tools.js';
 import { QQImageClient } from '../qq/image-client.js';
+import {beginWorkLookup,recordImageDelivery} from '../qq/work-lookup.js';
+import {recentWorks} from '../qq/works.js';
 import { QQImageLibrary } from '../qq/image-library.js';
 import { QzoneMemory } from '../memory/qzone.js';
 import {assistantDialogueNotes} from './context.js';
@@ -48,20 +51,22 @@ import { ForwardRecords,forwardTools,readQQQuoteTool,requestsForwardAnnotation,r
 
 import {sendLibraryImage,sendCatalogFile} from '../qq/file-delivery.js';
 import { qqContextPrompt } from '../prompts.js';
-import {boundDevelopmentOwner,developmentHandoff,developmentIntent,developmentMessages,developmentStatus,developmentStatusTool,developmentTool} from '../development/intake.js';
+import {boundDevelopmentOwner,developmentHandoff,developmentIntent,developmentMessages,developmentStatus,developmentStatusTool,developmentTool,namedDeveloper} from '../development/intake.js';
 import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,readCuriosityTool,listConversationsTool,recordExperienceTool,validateToolArguments} from './shared-tools.js';
 import {workspaceAllowed,workspaceTools,type WorkspaceAccess,type WorkspaceToolAccess} from '../windows-workspace/tools.js';
 import {bilibiliAllowed,bilibiliModelTools} from '../bilibili/tools.js';
 import {bilibiliVideoTools,videoToolsAllowed} from '../bilibili/video-tools.js';
 import {singingAllowed,singingTools} from '../singing/tools.js';
 import type {SingingService} from '../singing/service.js';
+import {videoStudioAllowed,videoStudioTools} from '../video-studio/tools.js';
+import type {VideoStudioService} from '../video-studio/service.js';
 import {qqAskChannel,type AskGptService} from '../ask-gpt/service.js';
 import {askGptTools} from '../ask-gpt/tools.js';
 import type {BilibiliVideoService} from '../bilibili/video-service.js';
 import {nurseryAllowed,nurseryModelTools,isNurseryTool} from '../nursery/tools.js';
 import {NurseryClient,redactNurserySecrets,hasNurseryToken} from '../nursery/client.js';
 
-export const hasDevelopmentKeyword=(text:string)=>/neon/i.test(text);
+export const hasDevelopmentKeyword=(text:string)=>!!namedDeveloper(text);
 
 export class Bot {
   private pending=new Map<string,{group:string;messages:Message[];timer:NodeJS.Timeout}>();
@@ -77,6 +82,7 @@ export class Bot {
   windowsWorkspace?:WorkspaceAccess;
   bilibiliVideos?:BilibiliVideoService;
   singing?:SingingService;
+  videoStudio?:VideoStudioService;
   askGpt?:AskGptService;
   nursery?:NurseryClient;
   constructor(private root:string,private cfg:()=>Config,public store:Store,public ledger:Ledger,
@@ -161,9 +167,16 @@ export class Bot {
   }
   async flush():Promise<void>{for(const group of this.pending.keys())this.flushGroup(group);await Promise.all(this.chains.values());}
   private corpusFeedback(m:Message){
-    if(m.bot||m.forwards?.length||m.quotedMessageId||m.replyTo||m.user==='DeepSeekFish'||m.user===(m.qqAccount??m.oneBotDirect?.self))return;
-    try{this.corpus.observeFeedback({platform:'qq',conversation:m.group,contextId:m.id,accounts:[m.user]},redactNurserySecrets(m.oneBotDirect?.text??m.text),
-      this.cfg().admins.includes(m.user)||boundDevelopmentOwner(this.root)===m.user,m.id);}
+    const self=m.qqAccount??m.oneBotDirect?.self;
+    if(m.bot||m.forwards?.length||m.user==='DeepSeekFish'||m.user===self)return;
+    try{
+      const config=this.cfg(),developmentOwner=boundDevelopmentOwner(this.root),owner=this.externalPeople?.owner()||developmentOwner;
+      const ownerPrivate=m.group==='private:'+m.user&&m.user===owner&&conversationAllowed(config,m.group);
+      const quoted=m.quotedMessageId&&ownerPrivate?this.memory.quotedMessage(m.group,m.quotedMessageId):undefined;
+      this.corpus.observeFeedback({platform:'qq',conversation:m.group,contextId:m.id,accounts:privateQQNumbers(config,m.user,self)},
+        redactNurserySecrets(m.oneBotDirect?.text??m.text),config.admins.includes(m.user)||developmentOwner===m.user||ownerPrivate,m.id,
+        {quotedMessageId:m.quotedMessageId,...(quoted?.role==='assistant'?{quotedReplyText:quoted.text}:{})});
+    }
     catch(error){this.store.audit('corpus-feedback',m.group,JSON.stringify(errorDiagnostic(error)));}
   }
   private async respond(batch:Message[],acceptedAt=Date.now()):Promise<void>{
@@ -218,7 +231,7 @@ export class Bot {
       const privateMemory=last.group==='private:'+last.user&&conversationAllowed(c,last.group);
       const chainContext=this.activityChains&&(privateMemory&&boundDevelopmentOwner(this.root)===last.user||ownerSources.length)?
         activityChainActive(this.store,last.user).map(({title,nextStep,...state})=>{
-          const showDetails=privateMemory&&(devSources.length>0||!/neon|request_development|development_status|developmentMessages|ask_development/i.test(JSON.stringify([title,nextStep])));
+          const showDetails=privateMemory&&(devSources.length>0||!/neon|astra|request_development|development_status|developmentMessages|ask_development/i.test(JSON.stringify([title,nextStep])));
           return showDetails?{...state,title,nextStep}:state;
         }):undefined;
       const identity={self:(await this.transport.identity?.())?.userId,speaker:last.user,...(last.sender?{sender:last.sender}:{})};
@@ -252,11 +265,23 @@ export class Bot {
       const workspace:WorkspaceToolAccess|undefined=this.windowsWorkspace&&{...this.windowsWorkspace,channel:'qq'};
       const video=workspace&&this.bilibiliVideos?{service:this.bilibiliVideos,workspace}:undefined;
       const singing=workspace&&this.singing?{service:this.singing,workspace}:undefined;
+      const videoStudio=workspace&&this.videoStudio?{service:this.videoStudio,workspace}:undefined;
       const videoAllowed=videoToolsAllowed(c,video,last),developmentOwner=boundDevelopmentOwner(this.root);
       const videoSettings=videoAllowed&&developmentOwner===last.user?video?.service.data.settings():undefined;
       const bilibili=videoSettings?.enabled?video?.service.data.watchOverview(last.user,videoSettings.maxActiveWatchingInPrompt):undefined;
       const {day,timezone,...resources}=qqResources(c,this.ledger,last.group,last.user);
+      const library=new QQImageLibrary(this.root,this.store);
+      const ownerGallery=!!this.media&&!!this.imageClient&&workspaceAllowed(c,workspace,last);
+      let lookup:ReturnType<typeof beginWorkLookup>,works:ReturnType<typeof recentWorks>|undefined;
+      if(ownerGallery){
+        // Suggestions are optional. A catalog failure must not block a normal reply.
+        try{
+          works=recentWorks(this.store.db,last.group,this.root);
+          if(!incoming.length)lookup=beginWorkLookup(this.store,library,last,recent);
+        }catch(error){this.store.audit('qq-work-lookup',last.group,codeOf(error));}
+      }
       const context={character:{appearance:appearancePrompt(this.root),referenceId:'character'},timezone,day,qqIdentity:identity,
+        ...(works?{recentWorks:works,imageLookup:lookup?.context}:{}),
         currentTurn:{messageId:last.id,at:dialogueTime(last.at),historySince:dialogueTime(contextSince)},
         ...(recentReplies.length?{recentReplies}:{}),
         ...(quotedMessages.length?{quotedMessages}:{}),
@@ -272,17 +297,16 @@ export class Bot {
         'activeActivityChains 是现在仍在运行、排队或等待回执的链。主人要查看或继续同一件事时，沿用已存在的 chainId；活跃链会自己继续，只有新目标或主人明确要求重开才建新链。私聊可用 activity_chain_status({chainId}) 查进度和回执，主人要求停止指定链时用 activity_chain_cancel({chainId})。群里只报链的编号和进度。\n'+
         modelTimeJson({activeActivityChains:chainContext})});
       if(devSources.length)messages.splice(2,0,{role:'system',content:
-        '结合近聊，普通闲聊由你直接回复主人。找 Neon小猫提开发需求、改代码、修 Bug、加功能、查源码、确认方案以及后续追问或提醒，一律只用 request_development。需求列了多个改动点也照样用这个工具。对同一主人的追问或提醒，再调用一次 request_development，后台会接上 Neon小猫的主会话。\n'+
-        'activity_chain_start 只用于你自己连续执行多个前台平台动作，例如查贴吧、回帖、画图、发 QQ 空间。开发需求及向 Neon小猫的追问都不能用它。安排前台步骤时保留帖子链接和楼层等条件，回执带 chainId 才说明建链成功。\n'+
-        modelTimeJson({developmentMessages:devSources.map((source,i)=>({messageNumber:i+1,text:redact(source.text)}))})});
+        '主人点名 astra 时，称她为「astra龙姐」，她是你信赖的龙族姐姐，能自己查问题、写代码，也能在主人私聊明确授权下用 Windows 软件做东西。让她实际操作 Windows、用 Blender 建模、同步肥鱼设定图、看渲染预览或继续之前的 Windows 作业时用 access=windows。保留主人原话和工作区相对路径，由她直接调用工具并看实际画面。单纯问能不能做用 discuss。Neon小猫是另一位搭档。找她们、试探在不在、打招呼、讨论方案、提开发需求或追问都用 request_development，target 与原话对应。确认在不在也要真的传话，等回执再说她怎么答，别替她们回答。普通闲聊自己回复。ask_gpt 只供你独立查证自身能力，不能联系搭档。\n'+
+        'activity_chain_start 只用于你自己连续执行多个前台平台动作，例如查贴吧、回帖、画图、发 QQ 空间。开发和联系搭档都不能用它。安排前台步骤时保留帖子链接和楼层等条件，回执带 chainId 才说明建链成功。\n'+
+        modelTimeJson({developmentMessages:devSources.map((source,i)=>({messageNumber:i+1,target:namedDeveloper(source.text),text:redact(source.text)}))})});
       else if(this.activityChains&&ownerSources.length)messages.splice(2,0,{role:'system',content:
         '需要连续执行多个前台平台动作时，可用 activity_chain_start 安排有序 steps 或单项 nextStep。保留链接、楼层等目标条件，回执带 chainId 才表示建链成功。messageNumber 对应本轮 ownerMessages 编号。\n'+
         modelTimeJson({ownerMessages:ownerSources.map((source,i)=>({messageNumber:i+1,text:redact(source.text).replace(/request_development|development_status|developmentMessages|ask_development/gi,'[名称省略]')}))})});
       const turnContext=new TurnContext();
-      const library=new QQImageLibrary(this.root,this.store);
       const shared=new SharedTools({
         root:this.root,store:this.store,memory:this.memory,context:turnContext,signal:this.controller.signal,
-        cfg:this.cfg,workspace,video,singing,askGpt:this.askGpt,bilibiliOwner:()=>boundDevelopmentOwner(this.root),
+        cfg:this.cfg,workspace,video,singing,videoStudio,askGpt:this.askGpt,bilibiliOwner:()=>boundDevelopmentOwner(this.root),
         nursery:this.nursery,nurseryOwner:()=>boundDevelopmentOwner(this.root),nurseryChannel:'qq',
         nurseryProvidedToken:()=>providedNurseryToken,
         nurseryReceipt:async receipt=>{
@@ -310,7 +334,7 @@ export class Bot {
           if(image?.id!==id||typeof image.data!=='string')throw new FishError('IMAGE_REFERENCE_NOT_AVAILABLE');
           return Buffer.from(image.data,'base64');
         },
-        listImages:(message,source,offset)=>this.imageClient!.list(message,source,offset,this.controller.signal),
+        listImages:(message,source,offset,query)=>this.imageClient!.list(message,source,offset,this.controller.signal,query),
         listFiles:(message,offset)=>this.files.listFiles(message,offset,this.controller.signal),
         onQzonePage:(person,snapshot)=>{
           this.store.setMeta('qzone-navigation:'+last.group+':'+person,JSON.stringify({index:snapshot.index,nextIndex:snapshot.nextIndex,at:Date.now()}));
@@ -328,6 +352,7 @@ export class Bot {
       if(c.qqTransport==='onebot'&&last.group==='private:'+last.user)tools.push(sendQQMessage);
       if(externalPeople())tools.push(externalPeopleTool,updateExternalPersonProfileTool);
       if(isOwnerPrivate()&&selfExperienceSettings(this.store).enabled)tools.push(recordExperienceTool);
+      if(isOwnerPrivate())tools.push(personalPlanTool('private'));
       if(privateMemory)tools.push(...memoryIndexTools);
       if(privateMemory&&c.groupChatSearch)tools.push(listConversationsTool);
       if(c.curiosityPublicSearch)tools.push(readCuriosityTool);
@@ -340,12 +365,30 @@ export class Bot {
       if(workspaceAllowed(c,workspace,last))tools.push(...workspaceTools);
       if(videoAllowed)tools.push(...bilibiliVideoTools);
       if(singingAllowed(c,singing,last))tools.push(...singingTools);
+      if(videoStudioAllowed(c,videoStudio,last))tools.push(...videoStudioTools);
       if(this.askGpt?.allowed(qqAskChannel(c,last.group)))tools.push(...askGptTools);
       if(bilibiliAllowed(c,developmentOwner,last))tools.push(...bilibiliModelTools);
       if(nurseryAllowed(c,developmentOwner,last))tools.push(...nurseryModelTools);
       const used=new Set<string>(),trace:any[]=[];let calls=0,imageRequested=false,memeSent=false,imageSent=false;
+      const imageHint='成图已入库，尚未发送。交付用 send_image，可用 view_images 自检。决定只留存时用 reply({text:"…",keepImage:true})，不要声称已发。';
+      let imageReminded=false;
       let imageOutcome:Record<string,unknown>|undefined;const memeResults=new Map<string,Record<string,unknown>>();
       const visibleImages=new Set(mediaIds);
+      // Show the best match as an actual vision input, never dispatch an image by inference.
+      if(lookup?.preview){
+        try{
+          const viewed=await shared.viewImages(last,[lookup.preview.id]);
+          if(viewed.parts?.length){
+            const latest=messages.at(-1)!;
+            messages[messages.length-1]=turnContext.images({...latest,content:[{type:'text',text:String(latest.content)},
+              {type:'text',text:'图库自动匹配的参考画面，尚未发送。请结合聊天自行判断是否相关。'},...viewed.parts]},-1);
+            for(const id of viewed.viewedIds??[])visibleImages.add(id);
+          }
+        }catch(error){
+          this.controller.signal.throwIfAborted();
+          this.store.audit('qq-work-preview',last.group,codeOf(error));
+        }
+      }
       const maxRounds=24,maxCalls=64;let repaired=false,protocolRepairs=0,emptyRetries=0;
       const tracePath='runtime/logs/qq/'+randomUUID()+'.json';makeDir(this.root,'runtime/logs/qq');
       const startedAt=Date.now();let finishedAt:number|undefined,traceState='running',lastAction:any;
@@ -363,22 +406,29 @@ export class Bot {
           const live=this.cfg();
           const liveTools=tools.filter(tool=>!['search_corpus','save_corpus_card'].includes(tool.function.name)||corpus.enabled(corpusContext)).filter(tool=>tool.function.name!=='read_curiosity'||live.curiosityPublicSearch)
             .filter(tool=>tool.function.name!=='list_conversations'||live.groupChatSearch&&privateMemory&&conversationAllowed(live,last.group))
-            .filter(tool=>tool.function.name!=='record_experience'||isOwnerPrivate()&&selfExperienceSettings(this.store).enabled);
-          const offered=sendingAtClose?liveTools.filter(t=>t.function.name==='send_image'):closing?[{type:'function' as const,function:{name:'reply',description:'根据本轮已取得的内容回复并结束。',parameters:{type:'object',properties:{text:{type:'string',description:OUTBOUND_VOICE_HINT}},required:['text'],additionalProperties:false}}}]:liveTools;
-          const options={tools:offered,requireTool:true,...(closing?{toolChoice:sendingAtClose?'send_image':'reply'}:{}),
+            .filter(tool=>tool.function.name!=='record_experience'||isOwnerPrivate()&&selfExperienceSettings(this.store).enabled)
+            .filter(tool=>tool.function.name!=='personal_plan'||isOwnerPrivate()&&live.enabled&&conversationAllowed(live,last.group));
+          const offered=sendingAtClose?liveTools.filter(t=>['send_image','reply'].includes(t.function.name)):closing?[{type:'function' as const,function:{name:'reply',description:'根据本轮已取得的内容回复并结束。',parameters:{type:'object',properties:{text:{type:'string',description:OUTBOUND_VOICE_HINT}},required:['text'],additionalProperties:false}}}]:liveTools;
+          const options={tools:offered,requireTool:true,...(closing&&!sendingAtClose?{toolChoice:'reply'}:{}),
             maxOutputTokens:devSources.length&&!closing?null:undefined,signal:this.controller.signal};
           const maxOutputTokens=options.maxOutputTokens??this.cfg().maxOutputTokens;
           const compacted=turnContext.compact(round,messages,offered);
           const progress={round:round+1,maxRounds,remainingRounds:maxRounds-round,toolCallsUsed:calls,remainingToolCalls:Math.max(0,maxCalls-calls),maxToolCalls:maxCalls};
           const roundContext:ChatMessage[]=[...messages,{role:'system',content:clockPrompt()+'\n'+`本次QQ问答进度：第${progress.round}/${maxRounds}轮，含本轮还剩${progress.remainingRounds}轮；工具调用已用${calls}/${maxCalls}次，剩余${progress.remainingToolCalls}次。`+
             (round+1>20?'\n这轮可能搞不定，先汇报吧':'')+
-            (closing?'\n已到本次问答收尾阶段，请根据实际取得的内容'+(sendingAtClose?'发送已生成的图片。':'调用reply回复。'):'')}];
+            (closing?'\n已到本次问答收尾阶段，请根据实际取得的内容'+(sendingAtClose?imageHint:'调用reply回复。'):'')}];
           if(corpusReference&&corpus.enabled(corpusContext))roundContext.push({role:'system',content:corpusReference});
+          if(spontaneous)roundContext.push({role:'system',content:'想搭话就挑个你真在意的细节，接个新梗，或者说说自己的看法和真碰到的事。看一眼上次你说了什么，别复读，也别把对方的故事安到自己身上。'});
           const teaching=corpus.teachingHint(corpusContext,batch.map(m=>m.text).join(' ')+' '+messages.slice(-3).map(m=>typeof m.content==='string'?m.content:'').join(' '));
           if(teaching)roundContext.push({role:'system',content:teaching});
           const experienceChannel=isOwnerPrivate()?'qq_private':!last.group.startsWith('private:')&&live.groups.includes(last.group)?'qq_group':undefined;
           const owner=experienceChannel?experienceOwner():undefined;
           if(owner&&experienceChannel&&live.enabled&&conversationAllowed(live,last.group)){
+            if(experienceChannel==='qq_private')try{
+              const promises=new PersonalPlans(this.store,owner,'private').hint(question);
+              const interests=new PersonalPlans(this.store,owner,'explore').hint(question,Date.now(),false);
+              if(promises||interests)roundContext.push({role:'system',content:[promises,interests].filter(Boolean).join('\n')});
+            }catch(error){trace.push({round,phase:'plan-recall',diagnostic:errorDiagnostic(error)});}
             try{
               const accounts=privateQQNumbers(live,owner,identity.self,last.user);
               const remembered=recallExperiences(this.store,owner,question,{channel:experienceChannel,accounts,
@@ -398,15 +448,15 @@ export class Bot {
               }
             }throw e;
           }
-          const closingTool=sendingAtClose?'send_image':'reply';
-          if(closing&&completion.tool_calls?.length&&(completion.tool_calls.length!==1||completion.tool_calls[0].function.name!==closingTool)){
+          const closingTools=closing?offered.map(t=>t.function.name):[];
+          if(closing&&completion.tool_calls?.length&&(completion.tool_calls.length!==1||!closingTools.includes(completion.tool_calls[0].function.name))){
             // Preserve the actual unsupported calls as unexecuted native
             // pairs, then allow one bounded protocol correction for closing.
             const rejected=completion.tool_calls;
-            trace.push({round,protocolRepair:{stage:'closing',expectedTool:closingTool,receivedTools:rejected.map(call=>call.function.name),executed:false}});
+            trace.push({round,protocolRepair:{stage:'closing',expectedTools:closingTools,receivedTools:rejected.map(call=>call.function.name),executed:false}});
             const repairMessages:ChatMessage[]=[...roundContext,{role:'assistant',content:completion.text,tool_calls:rejected},
-              ...rejected.map(call=>({role:'tool' as const,tool_call_id:call.id,content:JSON.stringify({error:'TOOL_NOT_ALLOWED',stage:'closing',executed:false,availableTools:[closingTool]})})),
-              {role:'system',content:'刚才的工具调用不符合本轮收尾接口，均未执行。请调用'+closingTool+'，根据已有实际结果完成本轮。'},personaMessage];
+              ...rejected.map(call=>({role:'tool' as const,tool_call_id:call.id,content:JSON.stringify({error:'TOOL_NOT_ALLOWED',stage:'closing',executed:false,availableTools:closingTools})})),
+              {role:'system',content:'刚才的工具调用不符合本轮收尾接口，均未执行。请调用' +closingTools.join(' 或 ')+'，根据已有实际结果完成本轮。'},personaMessage];
             answerInput=repairMessages;
             completion=await traceModel(trace,saveTrace,modelPayload(this.cfg(),repairMessages,maxOutputTokens,options),round,onReservation=>this.model.complete(last.group,last.user,repairMessages,{...options,onReservation}),{repair:true,stage:'closing'});
           }
@@ -437,7 +487,7 @@ export class Bot {
           saveTrace();
           const privacy=new PromptNumberGuard(answerInput,this.store,this.transport.status!=='mock',privateQQNumbers(this.cfg(),identity.self,last.user,last.group));
           if(!completion.tool_calls?.length){
-            if(imageOutcome?.created&&imageOutcome.deliveryStatus==='not_attempted'){messages.push({role:'system',content:'成图 '+imageOutcome.catalogId+' 尚未发送，先调用send_image。'});continue;}
+            if(!closing&&!imageReminded&&imageOutcome?.created&&imageOutcome.deliveryStatus==='not_attempted'){imageReminded=true;messages.push({role:'system',content:imageHint});continue;}
             if(!completion.text.trim()){if(memeSent||imageSent){traceState='completed';break;}throw new FishError('DEEPSEEK_EMPTY_RESPONSE');}
             try{privacy.text(completion.text);}catch(e){
               if(!isPromptNumberBlocked(e))throw e;
@@ -446,7 +496,7 @@ export class Bot {
             }
             await this.send(last,completion.text);traceState='completed';break;
           }
-          if(closing){if(completion.tool_calls.length!==1||completion.tool_calls[0].function.name!==closingTool)throw new FishError('DEEPSEEK_TOOL_PROTOCOL_INVALID');}
+          if(closing){if(completion.tool_calls.length!==1||!closingTools.includes(completion.tool_calls[0].function.name))throw new FishError('DEEPSEEK_TOOL_PROTOCOL_INVALID');}
           else if(calls+completion.tool_calls.length>maxCalls)throw new FishError('QQ_TOOL_LIMIT');
           messages.push({role:'assistant',content:completion.text,tool_calls:completion.tool_calls});
           // A drawing turn may contain notes for the artist, even alongside a profile lookup.
@@ -478,7 +528,9 @@ export class Bot {
                     '本轮没有可选的主人原话，请等新的主人消息。'});
                 const plan=call.function.name===activityChainStartTool.function.name?activityChainPlan(args):undefined;
                 const intent=plan?(plan.discussion?developmentIntent({brief:plan.discussion}):undefined):
-                  developmentIntent({...args,taskId:args.taskId??source.taskRef});
+                  developmentIntent({...args,taskId:args.taskId??source.taskRef},source.text);
+                if(intent?.action==='send'&&intent.access==='windows'&&!source.privateOwner)
+                  throw toolArgumentError('access','Windows 软件操作只接受主人私聊授权。');
                 let chain:ReturnType<ActivityChains['prepare']>|undefined;
                 if(plan){
                   if(!this.activityChains)throw new FishError('ACTIVITY_CHAIN_NOT_ALLOWED');
@@ -486,7 +538,7 @@ export class Bot {
                     {steps:plan.steps,needsDiscussion:!!plan.discussion,allowDevelopment:devSources.length>0});
                   if(intent?.action==='send')intent.brief=chain.marker+'\n此环节只讨论并给出结论。后续操作由肥鱼的任务链处理。\n'+intent.brief;
                 }else if(args.followUp!==undefined){
-                  throw toolArgumentError('followUp','请移除 followUp，给 Neon小猫的追问直接写入 brief。');
+                  throw toolArgumentError('followUp','请移除 followUp，给搭档的追问直接写入 brief。');
                 }
                 const chainReceipt=chain?{chainId:chain.id,state:chain.state,readWith:'activity_chain_status'}:{};
                 if(chain&&!intent){
@@ -523,8 +575,9 @@ export class Bot {
                 validateToolArguments(tool,args);
                 if(typeof args.text!=='string')throw toolArgumentError('text','请输入文本字符串。');
                 if(completion.tool_calls.length!==1)throw toolArgumentError('reply','reply 请单独调用，先完成其他工具动作。');
-                if(imageOutcome?.created&&imageOutcome.deliveryStatus==='not_attempted'){
-                  result={sent:false,pendingImage:imageOutcome.catalogId,next:'先用send_image发送已生成的图，再回复。'};
+                if(!closing&&!imageReminded&&!args.keepImage&&imageOutcome?.created&&imageOutcome.deliveryStatus==='not_attempted'){
+                  imageReminded=true;
+                  result={sent:false,pendingImage:imageOutcome.catalogId,next:imageHint};
                   trace.push({tool:call.function.name,result});messages.push(turnContext.result(call.function.name,call.id,result,round));saveTrace();continue;
                 }
                 const memory=args.memory===undefined?undefined:updateKnowledge(this.root,args.memory);
@@ -574,6 +627,7 @@ export class Bot {
                     trace.push({tool:'send_meme',phase:'submitted',id});saveTrace();
                     const delivery=await this.transport.meme(last,original),qqMessageId=delivery?.messageId;
                     memeSent=true;outcome={id,sent:true,deliveryStatus:'confirmed',...(qqMessageId?{qqMessageId}:{})};
+                    if(lookup)recordImageDelivery(this.store,last.group,id);
                     if(qqMessageId)this.media.recordSentMessage(last.group,qqMessageId,id);
                     this.media.sent(last.group,id);
                     const item=this.media.describe(last.group,id);outcome={...outcome,ref:item.ref,animated:item.animated};
@@ -655,16 +709,16 @@ export class Bot {
                   if(imageRequested){
                     result={...imageOutcome,reused:true};
                   }else{
-                    const {referenceIds,plan,referenceNotes}=imageToolPlan(args);
+                    const {referenceIds,plan,referenceNotes,withoutReference}=imageToolPlan(args);
                     const context=recentDrawingContext(recent,last);
-                    const blocked=library.missingReferences(last.group,last.user,referenceIds,last.text,plan,context);
+                    const blocked=library.missingReferences(last.group,last.user,referenceIds,last.text,plan,context,withoutReference);
                     if(blocked){
                       result=blocked;
                     }else{
                       if(!said&&remark){privacy.text(remark);await this.send(last,remark);said=true;}
                       imageRequested=true;imageAttempt=true;
                       trace.push({tool:'generate_image',phase:'submitted',at:Date.now(),referenceIds});saveTrace();
-                      const image=await this.imageClient.generate(last,plan,this.cfg().codexTimeoutMs,this.controller.signal,referenceIds,{context,referenceNotes});
+                      const image=await this.imageClient.generate(last,plan,this.cfg().codexTimeoutMs,this.controller.signal,referenceIds,{withoutReference,context,referenceNotes});
                       const details={codexNote:image.codexNote,attachedReferenceCount:image.attachedReferenceCount};
                       if(image.ok===false&&image.error==='IMAGE_REFERENCE_REQUIRED'){
                         imageRequested=false;imageAttempt=false;
@@ -678,7 +732,7 @@ export class Bot {
                         result={created:true,deliveryStatus:'not_attempted',retryScheduled:false,imageId:image.imageId,ref:image.ref,
                           catalogId:'generated-'+image.imageId,format:image.format,animated:image.animated,frames:image.frames,
                           mock:image.mock,references:image.references,characterReference:image.characterReference,resources:image.resources,
-                          ...details,conversation:last.group,manifest:image.manifest,next:{tool:'send_image',imageId:'generated-'+image.imageId}};
+                          ...details,conversation:last.group,manifest:image.manifest,next:imageHint};
                       }
                       trace.push({tool:'generate_image',phase:image.ok===false?'blocked':image.alreadyRequested?'existing':'generated',
                         state:image.state,at:Date.now(),imageId:image.imageId});saveTrace();
@@ -697,6 +751,16 @@ export class Bot {
                   },privacy);
                   if(!action)throw new FishError('TOOL_NOT_ALLOWED');
                   result=call.function.name==='read_forward'?presentForwardEmoticons(action.result):action.result;
+                  if(call.function.name==='video_studio_asset'&&args.op==='import'&&action.result?.ok===true&&
+                   imageOutcome?.deliveryStatus==='not_attempted'&&imageOutcome.catalogId===action.result.catalogId){
+                    imageOutcome={...imageOutcome,deliveryStatus:'stored_in_studio',assetPath:action.result.assetPath,next:undefined};
+                    if(typeof imageOutcome.imageId==='string'){
+                      const {resources:_resources,...receipt}=imageOutcome;
+                      try{this.store.setMeta('qq-image-result:'+imageOutcome.imageId,JSON.stringify(receipt));}
+                      catch(e){diagnostic=errorDiagnostic(e);}
+                    }
+                   }
+                  if(call.function.name==='video_studio_deliver'&&action.result?.deliveryStatus==='confirmed')imageSent=true;
                   if(call.function.name==='update_knowledge'&&action.result?.ok===true)editedKnowledgeVersion=action.result.version;
                   media=action.parts??[];
                   viewedIds.push(...action.viewedIds??[]);
@@ -823,6 +887,7 @@ export class Bot {
     if(typeof fileId!=='string')return;
     const image=result.mode==='image'||generated&&result.mode!=='file',name=result.name??('生成图片.'+String(result.format??'png'));
     const qqMessageId=typeof result.qqMessageId==='string'?result.qqMessageId:undefined;
+    if((image||result.imageFile===true)&&this.windowsWorkspace&&workspaceAllowed(this.cfg(),{...this.windowsWorkspace,channel:'qq'},m))recordImageDelivery(this.store,m.group,fileId);
     if(image&&qqMessageId&&fileId.startsWith('media-'))this.media?.recordSentMessage(m.group,qqMessageId,fileId);
     const id='attachment:'+randomUUID(),text='[发送'+(image?'图片':'文件')+'] '+name+'（ID：'+fileId+(typeof result.ref==='string'?'；ref：'+result.ref:'')+'；QQ已确认送达）',at=Date.now();
     this.memory.record({id,conversation:m.group,actor:'DeepSeekFish',replyTo:m.user,role:'assistant',text,at,source:'qq-file-sent',nativeMessageId:image?qqMessageId:undefined});
@@ -837,7 +902,7 @@ export class Bot {
     try{receipt=await this.transport.send(m,sent);}
     catch(e){const info=sendFailure(e,'send_qq_text','dispatch');throw new ProviderError(info.error,info,e);}
     const id='assistant:'+randomUUID();
-    try{this.corpus.recordUse({platform:'qq',conversation:m.group,contextId:m.id,accounts:[m.user]},sent,id);}catch(e){this.store.audit('corpus-use',m.group,codeOf(e));}
+    try{this.corpus.recordUse({platform:'qq',conversation:m.group,contextId:m.id,accounts:[m.user]},sent,receipt?.messageId??id);}catch(e){this.store.audit('corpus-use',m.group,codeOf(e));}
     try{this.memory.record({id,conversation:m.group,actor:'DeepSeekFish',replyTo:m.user,role:'assistant',text:sent,at:Date.now(),nativeMessageId:receipt?.messageId});
     if(this.cfg().qqTransport==='onebot'){
       this.store.db.prepare('INSERT INTO messages(id,grp,usr,text,at,mentioned,event,reply_to) VALUES (?,?,?,?,?,?,?,?)').run(id,m.group,'DeepSeekFish',sent,Date.now(),0,'ordinary',m.user);

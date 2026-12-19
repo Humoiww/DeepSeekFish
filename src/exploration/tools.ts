@@ -2,6 +2,7 @@ import {Corpus} from '../memory/corpus.js';
 import {externalPeopleTool,updateExternalPersonProfileTool,type ExternalPeople} from '../memory/external-people.js';
 import {allowedTiebaTools,SharedTools,imageToolPlan,memeToolIds,validateToolArguments,readCuriosityTool,listConversationsTool,recordExperienceTool} from '../agent/shared-tools.js';
 import {selfExperienceSettings} from '../memory/self-experiences.js';
+import {PersonalPlans,personalPlanTool} from '../memory/personal-plans.js';
 import type {SelfExperienceWorker} from '../memory/self-experience-worker.js';
 import {sendFailure,toolArgumentError,toolFailure} from '../agent/tool-feedback.js';
 import fs from 'node:fs';
@@ -41,6 +42,8 @@ import {INNER_VOICE_HINT,OUTBOUND_VOICE_HINT} from '../character.js';
 import {bilibiliVideoTools,videoToolsAllowed,type VideoToolAccess} from '../bilibili/video-tools.js';
 import {singingAllowed,singingTools,type SingingAccess} from '../singing/tools.js';
 import type {SingingService} from '../singing/service.js';
+import {videoStudioAllowed,videoStudioTools,type VideoStudioAccess} from '../video-studio/tools.js';
+import type {VideoStudioService} from '../video-studio/service.js';
 import type {AskGptService} from '../ask-gpt/service.js';
 import {askGptTools} from '../ask-gpt/tools.js';
 import type {BilibiliVideoService} from '../bilibili/video-service.js';
@@ -53,6 +56,9 @@ const tool=(name:string,description:string,properties:Record<string,unknown>={},
 const string={type:'string'};
 const innerText={...string,description:INNER_VOICE_HINT};
 const outboundText={...string,description:OUTBOUND_VOICE_HINT};
+const messageTool=(plans:boolean)=>tool('send_message','主动私聊主人；只发你此刻想说的话。发送不结束探索，也可以一直不发。',{
+ text:outboundText,...(plans?{progressId:{...string,description:'分享 personal_plan 里标为 ready 的新进展时传它的 progressId。普通消息不填。'}}:{})
+},['text']);
 const readOnlyTiebaTools=new Set(['get_tieba_account','get_tieba_replies','get_tieba_mentions','check_tieba_publication']);
 const extraTools=[
  readCuriosityTool,
@@ -61,7 +67,6 @@ const extraTools=[
   sources:{type:'array',items:string,description:'完整的公开 HTTP 或 HTTPS 网址。B 站视频请填写完整视频链接。没有来源网址时可省略。'},remove:{type:'boolean'}}),
  tool('read_exploration','查过去的探索经历与真实来源：query检索，runId翻看那次的工具结果和投递回执，offset翻页。',{runId:string,query:string,offset:{type:'integer',minimum:0}}),
  listConversationsTool,
- tool('send_message','主动私聊主人；只发你此刻想说的话。发送不结束探索，也可以一直不发。',{text:outboundText},['text']),
  tool('propose_project','把你想交给Codex的创意存成待审提案。仅排队，主人授权前不会执行。',{idea:innerText,why:innerText,brief:string},['idea','why','brief']),
  tool('finish_exploration','手上的事办完了，或这次只是闲逛，想休息就调用。可以传空对象，note是可选的小记，不会发QQ。',{note:innerText})
 ];
@@ -72,18 +77,20 @@ export interface ExplorationServices{
  windowsWorkspace?:WorkspaceAccess;
  bilibiliVideos?:BilibiliVideoService;
  singing?:SingingService;
+ videoStudio?:VideoStudioService;
  askGpt?:AskGptService;
  selfExperienceWorker?:SelfExperienceWorker;
  nursery?:NurseryClient;nurseryOwner?:()=>string|undefined;
  readRun:(id:string|undefined,offset:number,query?:string)=>unknown;
 }
-export type ExplorationToolRun=Pick<ExplorationRun,'id'|'owner'|'trigger'|'lock'>;
+export type ExplorationToolRun=Pick<ExplorationRun,'id'|'owner'|'trigger'|'lock'|'instruction'>;
 export class ExplorationTools{
  private memory:MemoryJournal;private seen=new Set<string>();
  private shared:SharedTools;
  private readonly workspace?:WorkspaceToolAccess;
  private readonly video?:VideoToolAccess;
  private readonly singing?:SingingAccess;
+ private readonly videoStudio?:VideoStudioAccess;
  private tiebaCapabilities:ModelTool[]=[];
  private identity:{speaker:string;self?:string};
  private toolsLoaded=false;
@@ -99,8 +106,12 @@ export class ExplorationTools{
   this.workspace=s.windowsWorkspace&&{...s.windowsWorkspace,channel:run.trigger==='activity_chain'?'activity_chain':'exploration'};
   this.video=this.workspace&&s.bilibiliVideos?{service:s.bilibiliVideos,workspace:this.workspace}:undefined;
   this.singing=this.workspace&&s.singing?{service:s.singing,workspace:this.workspace}:undefined;
+  this.videoStudio=this.workspace&&s.videoStudio?{
+   service:s.videoStudio,workspace:this.workspace,allowImages:()=>s.state.settings().allowImages,
+   allowDelivery:()=>run.trigger==='manual'&&!!run.instruction?.trim(),
+  }:undefined;
   this.shared=new SharedTools({
-   root:s.root,store:s.state.store,memory:this.memory,context,signal,account:s.tieba,cfg:s.cfg,workspace:this.workspace,video:this.video,singing:this.singing,
+   root:s.root,store:s.state.store,memory:this.memory,context,signal,account:s.tieba,cfg:s.cfg,workspace:this.workspace,video:this.video,singing:this.singing,videoStudio:this.videoStudio,
    askGpt:s.askGpt,askExploration:true,
    nursery:s.nursery,nurseryOwner:s.nurseryOwner??(()=>boundDevelopmentOwner(s.root)),nurseryChannel:run.trigger==='activity_chain'?'activity_chain':'exploration',
    search:s.search,searchEnabled:()=>s.cfg().search,searchActor:'exploration',browse:s.browse,download:s.download,
@@ -111,12 +122,12 @@ export class ExplorationTools{
    allowedRecall:conversation=>s.cfg().groups.includes(conversation),
    charge:usage=>s.state.store.db.prepare('UPDATE exploration_runs SET web_nano=web_nano+? WHERE id=?').run(Math.round(usage.chargedCny*1e9),run.id),
    guard:()=>this.guard(),onDiagnostic:error=>this.diagnostics.push(error),
-   reservePublication:(input,callId)=>{
-    if(!this.tiebaPostingAllowed)throw new FishError('EXPLORATION_TIEBA_MAINTENANCE');
-    return s.state.reservePublication(run,input,callId);
+   beforePublish:name=>{
+    if(name==='like_tieba'?!s.state.settings().allowTiebaPosts:!this.tiebaPostingAllowed)throw new FishError('EXPLORATION_TIEBA_MAINTENANCE');
    },
+   reservePublication:(input,callId)=>s.state.reservePublication(run,input,callId),
    view:(message,ids)=>s.library.view(message.group,message.user,ids),
-   listImages:(message,source,offset)=>s.library.list(message.group,message.user,source,offset),
+   listImages:(message,source,offset,query)=>s.library.list(message.group,message.user,source,offset,query),
    listFiles:(message,offset)=>new QQFileLibrary(s.root,s.state.store,s.library).list(message.group,message.user,offset),
   });
  }
@@ -127,6 +138,10 @@ export class ExplorationTools{
   this.toolsLoaded=true;
  }
  get self(){return this.identity.self;}
+ get autonomous(){
+  return ['random','tieba_patrol','tieba_mention','tieba_reply'].includes(this.run.trigger)||
+   this.run.trigger==='manual'&&!this.run.instruction;
+ }
  get tiebaPostingAllowed(){return this.run.trigger==='activity_chain'||this.s.state.settings().allowTiebaPosts;}
  private guard(){this.signal.throwIfAborted();this.runGuard();}
  publicationRequestId(args:any,callId:string){
@@ -139,37 +154,56 @@ export class ExplorationTools{
   const s=this.s,settings=s.state.settings(),recall=structuredClone(recallTools[0]);
   const peopleTools=s.externalPeople&&settings.owner===this.run.owner?[externalPeopleTool,updateExternalPersonProfileTool]:[];
   const experienceTools=settings.owner===this.run.owner&&selfExperienceSettings(s.state.store).enabled?[recordExperienceTool]:[];
+  const plans=this.autonomous&&settings.owner===this.run.owner;
   if(s.cfg().groupChatSearch)(recall.function.parameters.properties as any).conversation={type:'string',description:'默认主人私聊；可填list_conversations列出的授权群ID'};
   const chat=qqChatTools(!!s.people,settings.allowImages&&!!s.images&&s.cfg().images,!!s.qzone,'background').filter(t=>t.function.name!=='reply').map(t=>{
     const copy=structuredClone(t);delete (copy.function.parameters.properties as any)?.remark;
     if(copy.function.name==='generate_image')copy.function.description+=' 探索时是否发送由你决定。';return copy;
   });
-  const tieba=this.tiebaPostingAllowed?[...this.tiebaCapabilities,reportTiebaConflictTool]:
+  const tieba=this.tiebaPostingAllowed?[...this.tiebaCapabilities.filter(tool=>settings.allowTiebaPosts||tool.function.name!=='like_tieba'),reportTiebaConflictTool]:
    this.tiebaCapabilities.filter(t=>readOnlyTiebaTools.has(t.function.name));
   return [...extraTools.filter(t=>t.function.name!=='read_curiosity'||s.cfg().curiosityPublicSearch).filter(t=>t.function.name!=='list_conversations'||s.cfg().groupChatSearch),recall,...peopleTools,...experienceTools,...contextTools,...knowledgeTools,...new Corpus(s.state.store).tools({platform:'tieba',conversation:'tieba',contextId:this.run.id}),...(s.cfg().search?[...tieba,...webTools,...browseTools]:[]),...chat,
+    messageTool(plans),...(plans?[personalPlanTool('explore')]:[]),
     activityChainStatusTool,...memoryIndexTools,...imageLibraryTools(),...(s.transport.attachment?fileTools():[]),
     ...(nurseryAllowed(s.cfg(),s.nurseryOwner?s.nurseryOwner():boundDevelopmentOwner(s.root),this.message())?nurseryTools(this.run.trigger==='activity_chain'?'activity_chain':'exploration'):[]),
     ...mediaTools([]),...(s.forwards?forwardTools:[]),...(settings.allowPublicPosts&&s.publisher?[tool('publish_qzone','在你自己的QQ空间公开发布图文；与私聊不同，内容会公开。',{text:outboundText,imageId:string},['text','imageId'])]:[]),
     ...(workspaceAllowed(s.cfg(),this.workspace,{user:this.run.owner,group:'private:'+this.run.owner})?workspaceTools:[]),
     ...(videoToolsAllowed(s.cfg(),this.video,this.message())?bilibiliVideoTools:[]),
-    ...(singingAllowed(s.cfg(),this.singing,this.message())?singingTools:[]),...(s.askGpt?.allowed('exploration')?askGptTools:[])];
+    ...(singingAllowed(s.cfg(),this.singing,this.message())?singingTools:[]),
+    ...(videoStudioAllowed(s.cfg(),this.videoStudio,this.message())?videoStudioTools:[]),...(s.askGpt?.allowed('exploration')?askGptTools:[])];
  }
  /** Persist the uncertain state at dispatch. Local preparation has no external effect. */
- private async effect(kind:string,payload:unknown,operation:(dispatch:()=>void,received:(result:any)=>void)=>Promise<any>){
+ private async effect(kind:string,payload:unknown,operation:(dispatch:()=>void,received:(result:any)=>void)=>Promise<any>,progressId?:string){
   this.guard();const db=this.s.state.store,fingerprint=createHash('sha256').update(JSON.stringify([kind,payload])).digest('hex'),key=this.run.id+':'+fingerprint;
   const prior=db.db.prepare("SELECT state,result FROM exploration_effects WHERE (id=? AND state='confirmed') OR (owner=? AND fingerprint=? AND state='unconfirmed') ORDER BY created DESC LIMIT 1").get(key,this.run.owner,fingerprint) as any;
   if(prior)return {...JSON.parse(prior.result??'{}'),deliveryStatus:prior.state,reused:true,retryScheduled:false};
   let dispatched=false,ack:any;
   const persist=(result:any)=>db.db.prepare("INSERT INTO exploration_effects VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,result=excluded.result").run(key,this.run.id,this.run.owner,kind,fingerprint,result.deliveryStatus,Date.now(),JSON.stringify(result));
-  const dispatch=()=>{this.guard();persist({deliveryStatus:'unconfirmed',submissionStatus:'unknown',retryScheduled:false});dispatched=true;};
-  const received=(result:any)=>{ack=result;db.transaction(()=>{persist(result);if(result.deliveryStatus==='confirmed')db.db.prepare('UPDATE exploration_runs SET shared=shared+1 WHERE id=?').run(this.run.id);});};
+  const plans=progressId?new PersonalPlans(db,this.run.owner,'explore'):undefined;
+  const dispatch=()=>{
+   this.guard();
+   const pending={deliveryStatus:'unconfirmed',submissionStatus:'unknown',retryScheduled:false};
+   if(plans&&progressId)db.transaction(()=>{plans.delivery(progressId,'unconfirmed');persist(pending);});
+   else persist(pending);
+   dispatched=true;
+  };
+  const received=(result:any)=>{ack=result;db.transaction(()=>{
+   persist(result);
+   if(result.deliveryStatus==='confirmed'){
+    if(progressId)plans?.delivery(progressId,'confirmed');
+    db.db.prepare('UPDATE exploration_runs SET shared=shared+1 WHERE id=?').run(this.run.id);
+   }
+  });};
   try{
    const result=await operation(dispatch,received);
    if(!ack)received({...result,deliveryStatus:result.deliveryStatus??'confirmed'});
    return ack;
   }catch(e){
    this.diagnostics.push(errorDiagnostic(e));if(ack)return {...ack,recordError:toolFailure(e,'record_delivery')};
-   const failure=sendFailure(e,kind,dispatched?'dispatch':'before');persist(failure);return failure;
+   const failure=sendFailure(e,kind,dispatched?'dispatch':'before');
+   if(dispatched&&plans&&progressId&&failure.deliveryStatus==='failed')db.transaction(()=>{plans.delivery(progressId,'ready');persist(failure);});
+   else persist(failure);
+   return failure;
   }
  }
  private recordSent(id:string,text:string,nativeMessageId?:string){
@@ -183,7 +217,7 @@ export class ExplorationTools{
   const offered=this.available().find(t=>t.function.name===name);if(!offered)throw new FishError('TOOL_NOT_ALLOWED');
   if(!['nursery_read','nursery_act'].includes(name)&&hasNurseryToken(args))throw new FishError('NURSERY_TOKEN_DISCLOSURE');
   const out=(result:any,parts?:ChatPart[])=>({result,parts});
-  const shared=await this.shared.execute(offered,args,m,callId,()=>name==='publish_tieba'
+  const shared=await this.shared.execute(offered,args,m,callId,()=>name==='publish_tieba'||name==='like_tieba'
    ? this.publicationRequestId(args,callId):'explore:'+this.run.id+':'+callId,undefined,privacy);
   if(shared){
    for(const id of shared.viewedIds??[])this.seen.add(id);
@@ -242,7 +276,13 @@ export class ExplorationTools{
   }
   if(name==='send_message'){
     if(typeof args.text!=='string'||!args.text.trim()||args.text.length>s.cfg().maxChars||hasToolMarkup(args.text))throw new FishError('INVALID_MESSAGE');
-    const text=redact(args.text);return out(await this.effect('text',text,async(dispatch,received)=>{dispatch();await s.transport.send(m,text);received({sent:true,text,deliveryStatus:'confirmed'});this.recordSent('exploration-message:'+this.run.id+':'+createHash('sha256').update(text).digest('hex'),text);return {sent:true,text};}));
+    if(args.progressId!==undefined&&(typeof args.progressId!=='string'||!args.progressId))throw toolArgumentError('progressId','填入待分享进展的 progressId 或省略');
+    const text=redact(args.text);
+    return out(await this.effect('text',text,async(dispatch,received)=>{
+     dispatch();await s.transport.send(m,text);received({sent:true,text,deliveryStatus:'confirmed'});
+     this.recordSent('exploration-message:'+this.run.id+':'+createHash('sha256').update(text).digest('hex'),text);
+     return {sent:true,text};
+    },args.progressId));
   }
   if(name==='send_image'||name==='send_file')return out(await this.effect(name==='send_image'?'image':'file',args.imageId??args.fileId,async(dispatch,received)=>{
     const resolver={resolveFile:async(_m:Message,id:string)=>new QQFileLibrary(s.root,store,s.library).resolve(m.group,m.user,id)},options={onDispatch:dispatch,signal:this.signal,guard:()=>this.guard(),checkFilename:(filename:string)=>privacy?.text(filename),diagnostic:(d:Record<string,any>)=>{this.diagnostics.push(d);}};
@@ -258,8 +298,8 @@ export class ExplorationTools{
   }));
   if(name==='get_quota')return out(s.images?await s.images.status(m,this.signal):qqResources(s.cfg(),s.ledger,m.group,m.user));
   if(name==='generate_image'){
-    const {referenceIds,plan,referenceNotes}=imageToolPlan(args);
-    const result=await s.images!.generate(m,plan,s.cfg().codexTimeoutMs,this.signal,referenceIds,{referenceNotes});
+    const {referenceIds,plan,referenceNotes,withoutReference}=imageToolPlan(args);
+    const result=await s.images!.generate(m,plan,s.cfg().codexTimeoutMs,this.signal,referenceIds,{withoutReference,referenceNotes});
     if(result.ok===false)return out(result);
     if(result.alreadyRequested)return out({...result,...JSON.parse(store.getMeta('qq-image-result:'+result.imageId)??'{}'),reused:true});
     s.images!.verifiedImage(result.imageId,result.manifest,s.cfg().maxArtifactBytes);

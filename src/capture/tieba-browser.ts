@@ -15,6 +15,7 @@ import {publicAddress,type PublicPoster} from '../search/public-web.js';
 import {replyRequest,replyPage} from '../tieba/replies.js';
 import {MENTIONS_URL,mentionPage} from '../tieba/mentions.js';
 import {sendAppReply,AppPostFailure} from '../tieba/app-post.js';
+import {sendTiebaLike,TIEBA_AGREE_URL,type LikePlan} from '../tieba/like.js';
 import {WebPostGate,webPostResponse,webPostResult,type WebOutcome} from '../tieba/web-post.js';
 import {MODERATOR_PRE,MODERATOR_SUBMIT,moderatorReceipt,moderatorResult,type ModeratorReceipt} from '../tieba/moderator.js';
 interface ModeratorPage {forumId:string;declaration?:string;escaped?:string;armed:boolean;writes:number;eligibility?:ModeratorReceipt;receipt?:ModeratorReceipt;before?:()=>void;outcome?:(result:any)=>void}
@@ -557,21 +558,25 @@ export class TiebaBrowser implements AccountBrowser {
   const cookie=(name:string)=>cookies.cookies?.find((c:any)=>c.name===name&&['baidu.com','.baidu.com','tieba.baidu.com','.tieba.baidu.com'].includes(c.domain))?.value;
   const value=cookie('BDUSS');return typeof value==='string'&&value?value:null;
  }
- private async accountPoster(writing=false):Promise<PublicPoster|null>{
-  const bduss=await this.bduss();if(!bduss)return null;
+ private async accountPoster(writing=false,credential?:string,beforeLike?:()=>void):Promise<PublicPoster|null>{
+  const bduss=credential??await this.bduss();if(!bduss)return null;
   const poster:PublicPoster=async(raw,body,signal)=>{
-   const u=new URL(raw);if(u.origin!=='https://tiebac.baidu.com'||!['/c/f/frs/page','/c/f/pb/page','/c/f/pb/floor','/c/s/login','/c/f/forum/like','/c/u/feed/atme',...(writing?['/c/c/thread/add']:[])].includes(u.pathname)||u.search)throw new FishError('TIEBA_READ_TARGET_DENIED');
+   const u=new URL(raw),agree=u.href===TIEBA_AGREE_URL;
+   const pathAllowed=['/c/f/frs/page','/c/f/pb/page','/c/f/pb/floor','/c/s/login','/c/f/forum/like','/c/u/feed/atme'].includes(u.pathname)||
+    writing&&(u.pathname==='/c/c/thread/add'||agree);
+   if(u.origin!=='https://tiebac.baidu.com'||!pathAllowed||u.search)throw new FishError('TIEBA_READ_TARGET_DENIED');
    const fields=Object.fromEntries(body);delete fields.sign;if(u.pathname==='/c/s/login')fields.bdusstoken=bduss;else fields.BDUSS=bduss;
    const privateBody=new URLSearchParams(fields);privateBody.set('sign',createHash('md5').update(Object.keys(fields).sort().map(k=>k+'='+fields[k]).join('')+'tiebaclient!!!').digest('hex'));
-   return this.request(raw,Buffer.from(privateBody.toString()),'application/x-www-form-urlencoded',signal);
+   return this.request(raw,Buffer.from(privateBody.toString()),'application/x-www-form-urlencoded',signal,undefined,false,agree?beforeLike:undefined);
   };
   return poster;
  }
- private async request(raw:string,bytes:Buffer,type:string,signal?:AbortSignal,userAgent='bdtb for Android 12.64.1.1',compressed=false):ReturnType<PublicPoster>{
+ private async request(raw:string,bytes:Buffer,type:string,signal?:AbortSignal,userAgent='bdtb for Android 12.64.1.1',compressed=false,beforeSend?:()=>void):ReturnType<PublicPoster>{
    const timeout=AbortSignal.timeout(20000),active=AbortSignal.any([timeout,this.lifetime.signal,...(signal?[signal]:[])]);active.throwIfAborted();
    const u=new URL(raw);let aborted:()=>void=()=>{};
    const addresses=await Promise.race([dns.lookup(u.hostname,{all:true}),new Promise<never>((_,reject)=>{aborted=()=>reject(active.reason);active.addEventListener('abort',aborted,{once:true});if(active.aborted)aborted();})]).catch(e=>{if(timeout.aborted&&!this.lifetime.signal.aborted)throw new FishError('TIEBA_READ_TIMEOUT');throw e;}).finally(()=>active.removeEventListener('abort',aborted));
    active.throwIfAborted();if(!addresses.length||addresses.some(a=>!publicAddress(a.address)))throw new FishError('TIEBA_PRIVATE_ADDRESS');const address=addresses.find(a=>a.family===4)??addresses[0];
+   beforeSend?.();
    return new Promise((resolve,reject)=>{
     const rejectRequest=(e?:unknown)=>reject(this.lifetime.signal.aborted?this.lifetime.signal.reason:new FishError(timeout.aborted?'TIEBA_READ_TIMEOUT':e instanceof FishError?e.code:'TIEBA_READ_NETWORK_FAILED'));
     const req=https.request(u,{method:'POST',agent:false,signal:active,maxVersion:'TLSv1.2',headers:{'content-type':type,'content-length':bytes.length,'user-agent':userAgent,...(compressed?{'accept-encoding':'gzip, deflate, br'}:{}),...(type.startsWith('multipart/')?{'x_bd_data_type':'protobuf'}:{})},lookup:((_host:any,opts:any,cb:any)=>opts.all?cb(null,[address]):cb(null,address.address,address.family)) as any},res=>{
@@ -607,6 +612,22 @@ export class TiebaBrowser implements AccountBrowser {
   const found=result.rows?.find((r:any)=>r.postId===postId&&r.threadId===threadId);if(!found)return null;
   if(!found.reason)throw new FishError('TIEBA_DELETION_STATE_UNAVAILABLE');
   return {...found,source:'tieba_account_recycle',category:'system',timeZone:'Asia/Hong_Kong'};
+ }
+ async like(plan:LikePlan,beforeSend?:()=>void){
+  let auth:{bduss:string;tbs:string},poster:PublicPoster;
+  try{
+   const bduss=await this.bduss();if(!bduss)throw new FishError('TIEBA_LOGIN_REQUIRED');
+   const signed=await this.accountPoster(true,bduss,beforeSend);if(!signed)throw new FishError('TIEBA_LOGIN_REQUIRED');
+   const result=await signed('https://tiebac.baidu.com/c/s/login',new URLSearchParams({_client_type:'2',_client_version:'12.64.1.1'}));
+   let login:any;try{login=JSON.parse(result.bytes.toString());}catch{throw new FishError('TIEBA_IDENTITY_FORMAT_CHANGED');}
+   const tbs=login?.anti?.tbs;
+   if(!['0',0].includes(login?.error_code)||typeof tbs!=='string'||!tbs.trim())throw new FishError('TIEBA_LOGIN_REQUIRED');
+   auth={bduss,tbs};poster=signed;
+  }catch(error){
+   const code=error instanceof FishError&&['TIEBA_LOGIN_REQUIRED','TIEBA_IDENTITY_FORMAT_CHANGED'].includes(error.code)?error.code:'TIEBA_LIKE_AUTH_FAILED';
+   throw new AppPostFailure(code,{transport:'app_agree',stage:'signing',notSubmitted:true});
+  }
+  return sendTiebaLike(plan,auth,poster);
  }
  async sendPost(request:ReturnType<typeof postingRequest>){
   const poster=await this.accountPoster(true);if(!poster)throw new FishError('TIEBA_LOGIN_REQUIRED');

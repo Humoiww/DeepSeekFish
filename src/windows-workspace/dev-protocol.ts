@@ -32,6 +32,27 @@ export function devWritablePath(value:unknown,allowRoot=false){
  return name;
 }
 
+export function studioPath(input:unknown,root=false){
+ const name=devWritablePath(input,root);
+ if(name!=='.'&&name.split('/').some(part=>part.startsWith('.')||/^(?:credentials?|secrets?|id_rsa|id_ed25519)(?:\.|$)|\.(?:pem|key|pfx|p12)$/i.test(part)))
+  throw new FishError('WINDOWS_WORKSPACE_INVALID_PATH');
+ return name;
+}
+
+export function workspaceImagePath(value:unknown){
+ const path=studioPath(value);
+ if(!/\.(?:png|jpe?g|webp)$/i.test(path))throw new FishError('WINDOWS_WORKSPACE_INVALID_PATH');
+ return path;
+}
+
+export function imageReadArgs(input:unknown){
+ if(!object(input)||input.op!=='stat'&&input.op!=='read_chunk')throw bad();
+ workspaceImagePath(input.path);
+ const args=blobArgs(input);
+ if(args.op==='read_chunk'&&(!args.expectedSha256||Number(args.byteOffset)+Number(args.maxBytes)>16*1024*1024))throw bad();
+ return args;
+}
+
 function checksum(value:unknown):string{
  if(typeof value!=='string'||!sha256Pattern.test(value))throw bad();
  return value.toLowerCase();

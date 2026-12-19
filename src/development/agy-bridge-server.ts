@@ -11,25 +11,30 @@ import {safePath,writePrivateAtomic} from '../paths.js';
 import {FishError,codeOf} from '../types.js';
 import {BridgeRecords,bridgeText} from './bridge-records.js';
 import {parseAgyQuota} from './agy-quota.js';
+import {cleanGeminiText,GeminiBackend,geminiErrorDetail,listGeminiModels,runGemini,testGeminiConnection} from './agy-gemini.js';
+import {AstraWindows,carryWindowsCheckpoint} from './astra-windows.js';
 import {NativeBridgeCodex} from './agy-codex.js';
 import {AgySite,siteHtmlIssues,siteRoots} from './agy-site.js';
 import {hash,revision,type Tree} from './workspace.js';
-import {agyQuotaTtlMs,allowedBridgePath,allowedSitePath,bridgeRoots,cancelSchema,conversationPattern,inkfishchanSiteUrl,resetConversationSchema,
+import {astraModel,solModel,agyQuotaTtlMs,allowedBridgePath,allowedSitePath,bridgeRoots,cancelSchema,emptyRequestSchema,conversationPattern,inkfishchanSiteUrl,resetConversationSchema,
  isBridgeRecordKind,maxChangeBytes,maxChanges,maxFileBytes,matchesSchema,reviewSchema,steerSchema,taskIdPattern,triageSchema,turnSchema,
  type AgyCancelRequest,type AgyCancelResult,type AgyConversation,type AgyChange,type AgyQuota,type AgyStage,type AgyStatus,type AgyTurnRequest,
  type AgySteerRequest,type AgySteerResult,type AgyTurnResult,type BridgeEvent,type CodexSpec,type Review,type Triage} from './agy-bridge-types.js';
+import type {DevelopmentTarget} from './intake.js';
 
 type BridgeOptions={
+ astraProcess?:import('../codex/process.js').ProcessSpec;
  appRoot:string;stateDir:string;agyBin:string;codexSocket:string;codexModel?:string;codexEffort?:string;model?:string;effort:string;
  sourceDir?:string;siteDir?:string;nativeAgy?:string;nativeCodex?:string;
  windowsDevSocket?:string;
  stageTimeout:number;codexTimeout:number;maxRetries:number;
 };
-type ProcessKind='agy'|'verify'|'site_git'|'winws';
+type ProcessKind='agy'|'gemini_read'|'verify'|'site_git'|'winws';
 type Invocation={command:string;args:string[];cwd:string;env:NodeJS.ProcessEnv;kind:ProcessKind};
 type Runner=(invocation:Invocation)=>Invocation;
-type Active={id:string;stage:AgyStage;startedAt:number;controller:AbortController;recentEvents:BridgeEvent[];
- generation:number;conversationId?:string;codex?:NativeBridgeCodex;
+type WindowsDelivery={key:string;dir:string;file:string;listeners:Set<ServerResponse>};
+type Active={delivery?:WindowsDelivery;id:string;target:DevelopmentTarget;stage:AgyStage;startedAt:number;controller:AbortController;recentEvents:BridgeEvent[];
+ generation:number;conversationId?:string;codex?:NativeBridgeCodex;gemini?:boolean;geminiSteps?:BridgeEvent[];geminiFallback?:BridgeEvent;
  steered:Map<string,{request:AgySteerRequest;turnId:string}>;steering:Map<string,Promise<AgySteerResult>>};
 type Execution={code:number|null;output:string;error:string;timedOut:boolean;signal?:NodeJS.Signals;oomKilled?:boolean};
 type Entry={hash:string;mode:number;size:number};
@@ -38,7 +43,7 @@ type Snapshot=Map<string,Entry>;
 type Verification={
  code:{exit:number|null;timedOut:boolean};build?:Execution;test?:Execution;
  violations:string[];status:string;stat:string;diff:string;siteChecks?:string[];
- windowsChecks?:{jobId:string;function:string;createdAt:string;finishedAt:string;exitCode?:number}[];
+ preview?:string;previewWarning?:string;reference?:string;windowsChecks?:{jobId:string;function:string;createdAt:string;finishedAt:string;exitCode?:number}[];
 };
 type EditTarget={kind:'main_repo';installed:Snapshot}|{kind:'inkfishchan_site';site:AgySite};
 
@@ -48,6 +53,8 @@ const temporaryDir=tmpdir();
 const safeName=(name:string)=>name.split('/').every(part=>!!part&&!part.startsWith('.')&&/^[\p{L}\p{N}_. @+-]+$/u.test(part));
 const testArgs=['--test','--test-isolation=none','--test-concurrency=1','dist/tests/*.test.js'];
 const mainConversationFile='main-conversation.json';
+const astraThreadFile='astra-main-thread.json';
+const astraEffort='xhigh';
 const mainCodexFile='main-codex-thread.json';
 const siteCodexFile='site-codex-thread.json';
 const siteFolder='humoi-forge-InkFishChan';
@@ -82,7 +89,8 @@ const policy=[
  '遵守 AGENTS.md 与 docs/project-conventions.md。分诊和评审只读，凭据、账号资料和宿主配置不属于授权。上线以实际回执为准。',
 ].join('\n');
 
-export function isolateAgy(invocation:Invocation,codexSocket:string,home=homedir()):Invocation{
+export function isolateAgy(invocation:Invocation,codexSocket:string,home=homedir(),
+ options:{privatePaths?:string[];readOnly?:boolean}={}):Invocation{
  const {command,args,cwd,env}=invocation;
  const agyState=path.join(home,'.gemini');
  const privateDirs=['/run','/tmp','/var/tmp'];
@@ -92,11 +100,13 @@ export function isolateAgy(invocation:Invocation,codexSocket:string,home=homedir
  // The Windows development socket is still available to the bridge and native Codex.
  return {...invocation,command:'/usr/bin/bwrap',args:[
   '--unshare-user','--disable-userns','--unshare-pid','--unshare-ipc','--cap-drop','ALL','--die-with-parent','--new-session',
+  ...(options.readOnly?['--unshare-net']:[]),
   '--ro-bind','/','/','--proc','/proc','--dev','/dev',
   ...privateDirs.flatMap(dir=>['--tmpfs',dir]),
   ...(!privateDirs.includes(codexDir)&&!isPrivate(codexDir)?['--tmpfs',codexDir]:[]),
-  '--bind-try',agyState,agyState,
+  ...(!options.readOnly?['--bind-try',agyState,agyState]:[]),
   ...(isPrivate(cwd)?['--ro-bind',cwd,cwd]:[]),
+  ...(options.privatePaths??[]).filter(file=>!isPrivate(file)||file.startsWith(cwd+'/')).flatMap(file=>['--tmpfs',file]),
   '--chdir',cwd,'--setenv','TMPDIR','/tmp','--unsetenv','SSH_AUTH_SOCK',
   '--setenv','FISH_WINDOWS_DEV_SOCKET','/run/windows-dev-unavailable.sock',
   '--',command,...args,
@@ -172,6 +182,16 @@ function ownedDirectory(folder:string){
  const stat=fs.lstatSync(folder);
  if(!stat.isDirectory()||stat.uid!==process.getuid?.()||(stat.mode&0o077)!==0)throw new FishError('DEV_AGY_UNSAFE_STATE_DIR');
  return folder;
+}
+
+function pruneAgyEvidence(directory:string){
+ const records=fs.readdirSync(directory).filter(name=>name.endsWith('.json')&&name.startsWith('agy-')&&taskIdPattern.test(name.slice(4,-5)))
+  .map(name=>({name,modified:fs.lstatSync(path.join(directory,name)).mtimeMs})).sort((a,b)=>b.modified-a.modified);
+ for(const old of records.slice(20))fs.rmSync(path.join(directory,old.name),{force:true});
+}
+function childEnvironment(key?:string){
+ return Object.fromEntries(Object.entries(process.env).filter(([name,value])=>!/^(?:GEMINI|GOOGLE(?:_AI)?)_API_KEY$/i.test(name)&&
+   !(key&&value?.includes(key))));
 }
 
 function scan(folder:string,onFile?:(name:string,entry:Entry,bytes:Buffer)=>void,site=false){
@@ -274,13 +294,13 @@ function run(invocation:Invocation,input:string,timeoutMs:number,signal:AbortSig
    }else buffer.text+=trailing;
   };
   child.stdout.setEncoding('utf8').on('data',(part:string)=>{
-   output=(output+part).slice(-limit);
+   output=invocation.kind==='gemini_read'?(output+part).slice(0,limit):(output+part).slice(-limit);
    if(invocation.kind==='agy'||invocation.kind==='winws')return;
    lines(stdout,part,row=>processEvent('验证输出',row));
   });
   child.stderr.setEncoding('utf8').on('data',(part:string)=>{
    error=(error+part).slice(-4000);
-   lines(stderr,part,row=>processEvent('进程诊断',row));
+   if(invocation.kind!=='winws')lines(stderr,part,row=>processEvent('进程诊断',row));
   });
   child.stdin.on('error',()=>{});
   child.once('error',error=>{
@@ -355,10 +375,17 @@ class Bridge {
  private readonly schemaDir:string;
  private conversationGeneration=0;
  private readonly records:BridgeRecords;
+ private readonly gemini:GeminiBackend;
+ private readonly privatePaths:string[];
+ private testingGemini=false;
 
  private lastEvents:BridgeEvent[]=[];
  constructor(private options:BridgeOptions,private launch:Runner=invocation=>invocation){
   ownedDirectory(options.stateDir);
+  const backendDir=ownedDirectory(path.join(options.stateDir,'neon-private'));
+  this.gemini=new GeminiBackend(backendDir);
+  const inbox=path.join(options.appRoot,'runtime/data/development-inbox');
+  this.privatePaths=[backendDir,...(fs.lstatSync(inbox,{throwIfNoEntry:false})?.isDirectory()?[inbox]:[])];
   this.schemaDir=ownedDirectory(path.join(options.stateDir,'schemas'));
   fs.rmSync(path.join(options.stateDir,'clarifications.json'),{force:true});
   this.records=new BridgeRecords(options.stateDir,{agy:options.nativeAgy,codex:options.nativeCodex});
@@ -366,6 +393,12 @@ class Bridge {
    const last=JSON.parse(fs.readFileSync(path.join(options.stateDir,'last-run.json'),'utf8'));
    if(Array.isArray(last.events))this.lastEvents=last.events.slice(-20);
   }catch{/* Fresh installation or an older record format. */}
+  const receipts=ownedDirectory(path.join(options.stateDir,'windows-results'));
+  for(const name of fs.readdirSync(receipts)){
+   if(!name.endsWith('.json')||!taskIdPattern.test(name.slice(0,-5)))continue;
+   const file=safePath(receipts,name);
+   if(fs.lstatSync(file).mtimeMs<Date.now()-7*86400_000)fs.unlinkSync(file);
+  }
   const stale=Date.now()-24*60*60*1000;
   for(const folder of ['workspaces','scratch'].map(name=>path.join(options.stateDir,name))){
    const folderStat=fs.lstatSync(folder,{throwIfNoEntry:false});
@@ -389,10 +422,11 @@ class Bridge {
   if(this.quotaFlight)return this.quotaFlight.result;
   if(force&&Date.now()-this.quotaAttemptAt<10_000)return this.quota;
   const {agyBin,sourceDir,appRoot}=this.options,controller=new AbortController();
-  const invocation:Invocation={kind:'agy',command:agyBin,args:['-p','/quota','--print-timeout','30s'],cwd:sourceDir??appRoot,env:process.env};
+  const invocation:Invocation={kind:'agy',command:agyBin,args:['-p','/quota','--print-timeout','30s'],cwd:sourceDir??appRoot,
+   env:childEnvironment(this.gemini.config().apiKey)};
   const result=(async()=>{
    try{
-    const read=await run(this.launch(isolateAgy(invocation,this.options.codexSocket)),'',35_000,controller.signal,16*1024,()=>{});
+    const read=await run(this.launch(this.isolate(invocation)),'',35_000,controller.signal,16*1024,()=>{});
     if(read.timedOut)throw new FishError('DEV_AGY_QUOTA_TIMEOUT');
     if(read.code!==0)throw new FishError('DEV_AGY_QUOTA_FAILED');
     this.quota=parseAgyQuota(read.output);
@@ -421,10 +455,15 @@ class Bridge {
   }
  }
 
- private resetConversation(){
+ private resetConversation(target:DevelopmentTarget){
+  if(target==='astra'){
+   fs.rmSync(safePath(this.options.stateDir,astraThreadFile),{force:true});
+   return;
+  }
   fs.rmSync(safePath(this.options.stateDir,mainConversationFile),{force:true});
   fs.rmSync(safePath(this.options.stateDir,mainCodexFile),{force:true});
   fs.rmSync(safePath(this.options.stateDir,siteCodexFile),{force:true});
+  this.gemini.reset();
   this.conversationGeneration++;
  }
 
@@ -439,7 +478,7 @@ class Bridge {
   }
  }
 
- private async mainAgy(stage:'triage'|'review',prompt:string,cwd:string,active:Active){
+ private async mainNativeAgy(stage:'triage'|'review',prompt:string,cwd:string,active:Active){
   let id=active.conversationId??(active.generation===this.conversationGeneration?this.mainConversation()?.conversationId:undefined);
   let parsed:Awaited<ReturnType<Bridge['agy']>>;
   try{parsed=await this.agy(stage,prompt,cwd,active,id);}
@@ -459,9 +498,70 @@ class Bridge {
   return {...parsed,conversationId:active.conversationId};
  }
 
+ private isolate(invocation:Invocation,readOnly=false){
+  return isolateAgy(invocation,this.options.codexSocket,homedir(),{privatePaths:this.privatePaths,readOnly});
+ }
+
+ private async mainAgy(stage:'triage'|'review',prompt:string,cwd:string,active:Active,summary?:string,persistent=true){
+  const {provider,fallbackToApi,apiKey}=this.gemini.config();
+  const started=Date.now();
+  if(provider==='agy'&&!active.gemini){
+   try{return persistent?await this.mainNativeAgy(stage,prompt,cwd,active):await this.agy(stage,prompt,cwd,active);}
+   catch(error){
+    const code=codeOf(error);
+    if(!fallbackToApi||!apiKey||!['DEV_AGY_LOGIN_REQUIRED','DEV_AGY_QUOTA_EXHAUSTED'].includes(code))throw error;
+    active.controller.signal.throwIfAborted();
+    active.geminiFallback=this.event(active,{role:'bridge',title:'Antigravity 回退到 Google AI API',text:code});
+   }
+  }
+  active.gemini=true;
+  const remaining=this.options.stageTimeout-(Date.now()-started);
+  if(remaining<=0)throw new FishError('DEV_AGY_STAGE_TIMEOUT');
+  const deadline=AbortSignal.timeout(remaining);
+  const signal=AbortSignal.any([active.controller.signal,deadline]);
+  const keepHistory=()=>persistent&&active.generation===this.conversationGeneration;
+  const history=keepHistory()?this.gemini.history():undefined;
+  const steps=active.geminiSteps??=[];
+  const event=(step:BridgeEvent)=>{
+   const safe=this.event(active,step);
+   steps.push(safe);
+   if(steps.length>55)steps.shift();
+  };
+  this.phase(active,stage,stage==='triage'?'Neon 分诊':'Neon Review');
+  event({role:'bridge',title:'启动 Google AI API',text:this.gemini.config().geminiModel});
+  try{
+   const value=await runGemini(this.gemini.config(),{stage,appRoot:this.options.appRoot,cwd,signal,history:history?.contents,
+    prompt:prompt+'\n\nGoogle AI API 的命令工具只接受固定的只读命令。请按工具声明使用。',event,
+    run:async({command,args,cwd,signal})=>{
+     const result=await run(this.launch(this.isolate({kind:'gemini_read',command,args,cwd,
+      env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
+       GIT_ATTR_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0'}},true)),'',4000,signal,14000,()=>{});
+     signal.throwIfAborted();
+     if(result.timedOut)throw new FishError('DEV_AGY_GEMINI_COMMAND_TIMEOUT');
+     if(result.code!==0&&!(path.basename(command)==='rg'&&result.code===1))throw new FishError('DEV_AGY_GEMINI_COMMAND_FAILED');
+     return result.output;
+    }});
+   event({role:'assistant',title:'Neon 结论 · '+('decision' in value?value.decision:value.verdict),text:value.replyToFeiyu});
+   const conversation=keepHistory()?this.gemini.remember(history,summary??'审阅本次改动及验收结果',value):undefined;
+   return {value,conversationId:conversation?.conversationId};
+  }catch(error){
+   const cause=deadline.aborted&&!active.controller.signal.aborted?new FishError('DEV_AGY_STAGE_TIMEOUT'):error;
+   event({role:'bridge',title:'Google AI API 执行失败',text:[codeOf(cause),geminiErrorDetail(cause)].filter(Boolean).join(' · ')});
+   throw cause;
+  }finally{
+   try{
+    const directory=ownedDirectory(path.join(this.options.stateDir,'verification'));
+    const name='agy-'+active.id+'.json';
+    while(Buffer.byteLength(JSON.stringify(steps))>55000)steps.shift();
+    writePrivateAtomic(directory,name,JSON.stringify({taskId:active.id,steps:active.geminiFallback?[active.geminiFallback,...steps.slice(-54)]:steps}));
+    pruneAgyEvidence(directory);
+   }catch(error){console.warn('Neon bridge could not save the Gemini session record',codeOf(error));}
+  }
+ }
+
  private async triage(request:AgyTurnRequest,active:Active){
   const main=request.mode==='development';
-  const state=main?this.mainConversation():undefined;
+  const state=main&&this.gemini.config().provider==='gemini_api'?this.gemini.history():main?this.mainConversation():undefined;
   const {lastDelivery,...input}=request;
   const cwd=this.options.sourceDir??this.options.appRoot;
   const siteDir=this.options.siteDir??path.join(cwd,siteFolder);
@@ -475,7 +575,7 @@ class Bridge {
    ...(main&&lastDelivery&&lastDelivery.at>(state?.updatedAt??0)?[
     '上次交付回执 '+bridgeText(lastDelivery.text,600),
    ]:[]),JSON.stringify(diagnosticSafe(input))].join('\n\n');
-  return main?this.mainAgy('triage',prompt,cwd,active):this.agy('triage',prompt,cwd,active);
+  return this.mainAgy('triage',prompt,cwd,active,request.ownerMessage||request.brief,main);
  }
 
  private async steer(active:Active,request:AgySteerRequest):Promise<AgySteerResult>{
@@ -487,6 +587,7 @@ class Bridge {
   const safe=diagnosticSafe(request) as AgySteerRequest;
   const operation=(async():Promise<AgySteerResult>=>{
    const turnId=await active.codex?.steer(safe.source,'主人对当前任务的补充：\n'+JSON.stringify(safe));
+   if(turnId&&active.target==='astra')this.event(active,{role:'owner',title:'主人补充',text:bridgeText(safe.ownerMessage,800)});
    if(!turnId)return {ok:true,accepted:false};
    active.steered.set(safe.source,{request:safe,turnId});
    this.event(active,{role:'bridge',title:'主人追问已送达当前 Codex 轮次',text:bridgeText(safe.brief,600)});
@@ -497,12 +598,15 @@ class Bridge {
  }
 
  private event(active:Active,event:BridgeEvent){
-  const entry={...event,text:event.text?.slice(0,800),at:event.at??Date.now()};
+  const key=this.gemini.config().apiKey;
+  const entry={...event,title:cleanGeminiText(event.title,key),text:event.text===undefined?undefined:
+   cleanGeminiText(event.text,key).slice(0,800),at:event.at??Date.now()};
   active.recentEvents.push(entry);
   if(active.recentEvents.length>20)active.recentEvents.shift();
   // Stream child diagnostics to journald so they survive an abnormal service exit.
-  const log=entry.title==='验证输出'?undefined:entry;
-  if(log)console.info('Neon bridge',JSON.stringify({taskId:active.id,stage:active.stage,...log}));
+  const log=entry.title==='验证输出'||entry.role==='owner'?undefined:entry;
+  if(log)console.info('Development bridge',JSON.stringify({taskId:active.id,target:active.target,stage:active.stage,...log}));
+  return entry;
  }
 
  private phase(active:Active,stage:AgyStage,title:string){
@@ -520,9 +624,13 @@ class Bridge {
     text:bridgeText([result.output,result.error].filter(Boolean).join('\n'),2200)};
   });
   if(evidence?.violations.length)steps.push({role:'bridge',at:Date.now(),title:'变更检查',text:bridgeText(evidence.violations.join('、'))});
+  if(evidence?.previewWarning)steps.push({role:'bridge',at:Date.now(),title:'画面核对提示',text:evidence.previewWarning});
+  if(evidence?.preview)steps.push({role:'bridge',at:Date.now(),title:'已回传并核对渲染图',text:bridgeText(evidence.preview)});
+  if(evidence?.reference)steps.push({role:'bridge',at:Date.now(),title:'已同步角色参考图',text:bridgeText(evidence.reference)});
+  for(const check of evidence?.windowsChecks?.slice(-30)??[])steps.push({role:'bridge',at:Date.now(),title:'Windows 作业回执',text:check.function+' '+check.jobId,exitCode:check.exitCode});
   if(evidence?.siteChecks?.length)steps.push({role:'bridge',at:Date.now(),title:'小屋静态验收',text:bridgeText(evidence.siteChecks.join('\n'))});
   const target=path.join(directory,session+'.json'),temp=target+'.tmp';
-  fs.writeFileSync(temp,JSON.stringify({taskId:active.id,steps:steps.filter(Boolean)}),{mode:0o600});
+  fs.writeFileSync(temp,JSON.stringify({taskId:active.id,target:active.target,steps:steps.filter(Boolean)}),{mode:0o600});
   fs.renameSync(temp,target);
   const entries=fs.readdirSync(directory).filter(name=>name.endsWith('.json')&&taskIdPattern.test(name.slice(0,-5)))
    .map(name=>path.join(directory,name)).sort((a,b)=>fs.lstatSync(b).mtimeMs-fs.lstatSync(a).mtimeMs);
@@ -532,14 +640,15 @@ class Bridge {
  private execute(kind:'agy'|'verify'|'winws',command:string,args:string[],cwd:string,active:Active,timeout:number,input='',limit=4000){
   active.controller.signal.throwIfAborted();
   const nodeBin=path.join(this.options.appRoot,'runtime/tools/node/bin');
-  const env={...process.env,PATH:[nodeBin,process.env.PATH].filter(Boolean).join(path.delimiter),
+  const env={...childEnvironment(this.gemini.config().apiKey),PATH:[nodeBin,process.env.PATH].filter(Boolean).join(path.delimiter),
+   ...(kind==='winws'?{FISH_WINDOWS_DEV_SOCKET:this.options.windowsDevSocket??windowsDevSocket}:{}),
    ...(kind==='verify'?{NODE_OPTIONS:'--max-old-space-size=768'}:{})};
   const title=kind==='verify'?(args[0]==='run'?'npm run build':'node --test · 单并发'):
-   kind==='winws'?'winws job '+args[2]:'Antigravity CLI';
+   kind==='winws'?(args[1]==='job'?'winws job '+args[2]:'Windows 软件作业'):'Antigravity CLI';
   const started=Date.now();
   this.event(active,{role:'bridge',title:'启动 '+title});
   const invocation={command,args,cwd,env,kind};
-  return run(this.launch(kind==='agy'?isolateAgy(invocation,this.options.codexSocket):invocation),input,timeout,active.controller.signal,limit,event=>this.event(active,event))
+  return run(this.launch(kind==='agy'?this.isolate(invocation):invocation),input,timeout,active.controller.signal,limit,event=>this.event(active,event))
    .then(result=>{
     const elapsed=((Date.now()-started)/1000).toFixed(1)+' 秒';
     this.event(active,{role:'bridge',title:title+(result.timedOut?'超时':'已退出'),exitCode:result.code??undefined,
@@ -581,8 +690,11 @@ class Bridge {
    throw new FishError('DEV_AGY_PERMISSION_REQUIRED');
   }
   const detail=providerError(result.output)+'\n'+result.error;
-  if(/authentication (?:required|failed)|unauthenticated|unauthorized|login required|not logged in|sign in|oauth/i.test(detail)){
+  if(/authentication (?:required|failed)|unauthenticated|unauthorized|login required|not logged in|sign in|oauth|session expired/i.test(detail)){
    throw new FishError('DEV_AGY_LOGIN_REQUIRED');
+  }
+  if(/resource[_ -]exhausted|rate[_ -]limit|quota.{0,60}(?:exceed|exhaust|limit|deplet|used up)|too many requests|(?:HTTP|status|code)[ :=]+429\b|额度.{0,12}(?:用尽|耗尽)|限流/i.test(detail)){
+   throw new FishError('DEV_AGY_QUOTA_EXHAUSTED');
   }
   if(conversationId&&conversationLost.test(detail))throw new FishError('DEV_AGY_CONVERSATION_UNAVAILABLE');
   if(result.code!==0){
@@ -600,9 +712,7 @@ class Bridge {
      try{
       const directory=ownedDirectory(path.join(this.options.stateDir,'verification'));
       writePrivateAtomic(directory,'agy-'+parsed.conversationId+'.json',JSON.stringify({taskId:active.id,steps:[step]}));
-      const records=fs.readdirSync(directory).filter(name=>name.startsWith('agy-')&&taskIdPattern.test(name.slice(4,-5)))
-       .map(name=>({name,modified:fs.lstatSync(path.join(directory,name)).mtimeMs})).sort((a,b)=>b.modified-a.modified);
-      for(const old of records.slice(20))fs.rmSync(path.join(directory,old.name),{force:true});
+      pruneAgyEvidence(directory);
      }catch(error){console.warn('Neon bridge could not save the session conclusion',codeOf(error));}
     }
     return parsed;
@@ -766,6 +876,11 @@ class Bridge {
   const {result:installed,violations}=scan(this.options.appRoot);
   if(violations.length)throw new FishError('DEV_AGY_UNSAFE_BASELINE');
   if(sourceRevision(installed)!==request.installedRevision)throw new FishError('DEV_AGY_BASE_REVISION_MISMATCH');
+  if(active.target==='astra'){
+   const direct:AgyTurnResult={ok:true,taskId:request.taskId,outcome:'reply_only',replyToFeiyu:'',
+    codexRetries:0,summary:{decision:'reply_only'},changes:[]};
+   return this.editMain(request,active,cwd,installed,direct);
+  }
   const triaged=await this.triage(request,active);
   const triage=triaged.value as Triage;
   const result:AgyTurnResult={ok:true,taskId:request.taskId,outcome:'reply_only',replyToFeiyu:bridgeText(redact(triage.replyToFeiyu),4000)!,
@@ -777,7 +892,7 @@ class Bridge {
    }
    return result;
   }
-  result.conversationId=triaged.conversationId??this.mainConversation()?.conversationId;
+  result.conversationId=triaged.conversationId??(!active.gemini?this.mainConversation()?.conversationId:undefined);
   if(triage.decision==='need_clarification'){
    result.outcome='need_clarification';
    return result;
@@ -805,6 +920,10 @@ class Bridge {
    }catch(error){return this.siteFailure(result,active,error);}
    finally{fs.rmSync(delta,{recursive:true,force:true});}
   }
+  return this.editMain(request,active,cwd,installed,result,triage.codexSpec);
+ }
+
+ private async editMain(request:AgyTurnRequest,active:Active,cwd:string,installed:Snapshot,result:AgyTurnResult,spec?:CodexSpec){
   // Only dirty baseline blobs and per-task diff data are stored here.
   const delta=fs.mkdtempSync(path.join(temporaryDir,'deepseekfish-neon-diff-'));
   try{
@@ -812,8 +931,80 @@ class Bridge {
     if(allowedBridgePath(name)&&entry.hash!==installed.get(name)?.hash)scratchFile(path.join(delta,'original'),name,bytes);
    });
    if(before.violations.length)throw new FishError('DEV_AGY_UNSAFE_BASELINE');
-   return await this.edit(request,active,cwd,before.result,{kind:'main_repo',installed},delta,triage.codexSpec,result);
+   return await this.edit(request,active,cwd,before.result,{kind:'main_repo',installed},delta,spec,result);
   }finally{fs.rmSync(delta,{recursive:true,force:true});}
+ }
+
+ // The same long-lived Astra thread is read-only on the VPS in Windows turns.
+ private async astraWindows(request:AgyTurnRequest,active:Active,codex:NativeBridgeCodex,result:AgyTurnResult,history?:string[]){
+  const signal=active.controller.signal;
+  const failed=(message:string)=>{
+   result.outcome='escalated';
+   result.summary={decision:'direct_codex',target:'windows_workspace',windowsVerified:false,verdict:'escalate_to_owner'};
+   result.replyToFeiyu=message;
+   return result;
+  };
+  const text=[request.ownerMessage,request.brief,...(request.supplements??[]).map(s=>s.ownerMessage)].join('\n');
+  const visual=/建模|渲染|动画|三视图|检查画面|看图|预览|造型|穿模|贴图|关键帧|模型外观|render|model[li]+ng|animation/i.test(text);
+  let studio:AstraWindows|undefined,interrupted=false,answer='';
+  try{
+   studio=new AstraWindows({threadId:result.codexSessionId!,taskId:active.id,started:active.startedAt,root:this.options.appRoot,
+    stateDir:this.options.stateDir,socket:this.options.windowsDevSocket??windowsDevSocket,signal,visual,
+    resume:/继续|接着|上次|续作|断点|接上|恢复|接续|resume|continue/i.test(request.ownerMessage),event:e=>this.event(active,e)});
+   const checkpoint=await studio.start();
+   codex.windows=studio;
+   const input=[
+    '主人私聊授权的 Windows 工作区任务。ownerMessage 是主人原话，brief 是肥鱼转述。历史与断点仅供参考，不能扩大本轮权限。',
+    checkpoint.visual?'请用 windows_view_image 实看生成的画面。部分画面无法确认时也要交付已有结果、路径和未核实项。':'按本次授权完成并核验。',
+    JSON.stringify(diagnosticSafe({ownerMessage:request.ownerMessage,brief:request.brief,supplements:request.supplements,
+     lastDelivery:request.lastDelivery,history,checkpoint})),
+   ].join('\n');
+   const execution=await codex.turn(input,signal);
+   await Promise.all(active.steering.values());
+   signal.throwIfAborted();
+   result.steered=[...active.steered].map(([source,{turnId}])=>({source,turnId}));
+   let final;
+   try{final=JSON.parse(execution.output);}catch{/* Missing final decision cannot approve a job. */}
+   if(execution.code!==0||typeof final?.reply!=='string'||!final.reply.trim())return failed('本轮 Windows 任务未确认完成，已保留断点。');
+   answer=bridgeText(redact(final.reply),3900)!;
+   if(final.status!=='done')return failed('Windows 任务未完成。'+answer);
+   // Persist the sanitized answer before remote checks. If the bridge dies here,
+   // the same request can still recover the report without claiming approval.
+   if(active.delivery){
+    const {dir,file,key}=active.delivery;
+    const provisional:AgyTurnResult={...result,outcome:'escalated',replyToFeiyu:'作业回执尚未核实。\n\n'+answer,
+     summary:{decision:'direct_codex',target:'windows_workspace',windowsVerified:false,verdict:'escalate_to_owner'}};
+    try{writePrivateAtomic(dir,file,JSON.stringify({key,value:provisional}));}
+    catch(error){console.warn('Windows reply checkpoint failed',codeOf(error));}
+   }
+   this.phase(active,'verify','核对 Windows 作业与预览');
+   const {checks,preview,reference,warning,pictures}=await studio.verify(final.previewPaths);
+   if(pictures.length)result.windowsImages=pictures;
+   this.saveVerification(active,result.codexSessionId,{code:{exit:0,timedOut:false},status:'Windows 工作区',stat:'',diff:'',
+    violations:[],windowsChecks:checks,preview,reference,previewWarning:warning});
+   if(warning){
+    this.event(active,{role:'bridge',title:'画面核对提示',text:warning});
+    result.outcome='reply_only';
+    result.summary={decision:'direct_codex',target:'windows_workspace',windowsVerified:false};
+    result.replyToFeiyu=answer+'\n\n【画面核对提示】'+warning+'。';
+    return result;
+   }
+   result.outcome='approved';
+   result.summary={decision:'direct_codex',target:'windows_workspace',windowsVerified:true,verdict:'approve'};
+   result.replyToFeiyu=answer;
+   return result;
+  }catch(error){
+   interrupted=signal.aborted||codeOf(error)==='DEV_AGY_CANCELLED';
+   if(interrupted)throw error;
+   const reason=codeOf(error);
+   this.event(active,{role:'bridge',title:'Windows 任务尚未通过验收',text:reason});
+   if(reason==='WINDOWS_WORKSPACE_OFFLINE')return failed('Windows 工作区离线，请上线后续作。');
+   const status=reason==='WINDOWS_STILL_RUNNING'?'Windows 作业仍在运行。':'Windows 作业未确认完成，已保留断点。';
+   return failed(status+(answer?'以下是 Astra 的报告，执行结果待核实。\n\n'+answer:''));
+  }finally{
+   codex.windows=undefined;
+   await studio?.close(interrupted||signal.aborted);
+  }
  }
 
  private async verifyWindows(active:Active,cwd:string,cli:string,execution:Execution):Promise<Verification>{
@@ -833,7 +1024,7 @@ class Bridge {
    const exec=job?.function==='dev.exec'||job?.function==='dev.gpu_run';
    if(checked.code!==0||checked.timedOut||job?.ok!==true||job.jobId!==id||job.status!=='succeeded'||
      job.result?.ok!==true||!(Date.parse(job.createdAt)>=active.startedAt)||!Number.isFinite(Date.parse(job.finishedAt))||
-     exec&&job.result.exitCode!==0){
+     exec&&(job.result.exitCode!==0||job.result.cancelled||job.result.timedOut)){
     evidence.violations.push('Windows 任务验收失败 '+id);
     continue;
    }
@@ -858,7 +1049,7 @@ class Bridge {
   try{
    codex=new NativeBridgeCodex({
     appRoot:this.options.appRoot,socket:this.options.codexSocket,cwd,timeout:this.options.codexTimeout,
-    model:this.options.codexModel,effort:this.options.codexEffort,target:'windows_workspace',
+    model:this.options.codexModel??solModel,effort:this.options.codexEffort,target:'windows_workspace',
    },event=>this.event(active,event));
    active.codex=codex;
    this.phase(active,'codex','Codex Windows 工作区');
@@ -914,10 +1105,15 @@ class Bridge {
   }
  }
 
- private async edit(request:AgyTurnRequest,active:Active,cwd:string,before:Snapshot,target:EditTarget,delta:string,spec:CodexSpec,result:AgyTurnResult){
+ private async edit(request:AgyTurnRequest,active:Active,cwd:string,before:Snapshot,target:EditTarget,delta:string,spec:CodexSpec|undefined,result:AgyTurnResult){
   const site=target.kind==='inkfishchan_site'?target.site:undefined;
-  const threadFile=site?siteCodexFile:mainCodexFile;
-  const instructions=site?[
+  const astra=active.target==='astra'?(request.access??'discuss'):undefined;
+  const threadFile=astra?astraThreadFile:site?siteCodexFile:mainCodexFile;
+  const instructions=astra?[
+   astra==='discuss'?'本轮只读。仅回答肥鱼，不改文件。':'本轮可按主人明确授权实施。只允许改动主仓库 src（排除 src/development）、assets、docs、tests、third_party、prompts、personas 内的文件。请自查本轮差异后交回桥接器验收。',
+   '你有 Windows 工作区和 Blender 等软件的桥接能力。实际使用需主人私聊明确要求且由肥鱼选择 windows 轮次。本轮不要访问 Windows。',
+   '下文 ownerMessage 是主人原话，brief 是肥鱼给你的话。lastDelivery 是上一次交付的实际回执。'
+  ]:site?[
    '你是 Codex，在肥鱼的小屋独立网站检出实现 Neon小猫的开发规格。先读本目录的 AGENTS.md、README.md 与 InkFishChan.md。',
    '本轮在网站 main 检出，只改 public/ 下的静态文件。按 public/_headers 的 CSP 使用同源资源。同源脚本、字体或接口需要与 CSP 配套。禁止内联 script、style、事件处理器、javascript: URL 与未授权外链。',
    '完成后汇报候选改动。由桥接器独立验收、交 Neon 审阅，再统一提交和推送。不要自行暂存、commit、push 或 cf deploy，也不要安装依赖。',
@@ -927,28 +1123,61 @@ class Bridge {
    '完成候选改动后简要汇报变更和用法。桥接器会在主仓库独立执行一次 npm run build，再对编译后的 JavaScript 串行运行 Node 测试。不要重复跑构建或测试，不要为了执行包管理器改写项目脚本或另建目录，不要部署或发送外部消息。',
   ];
   const prompt=[...instructions,
-   JSON.stringify(diagnosticSafe({spec,brief:request.brief,ownerMessage:request.ownerMessage,supplements:request.supplements,repairReason:request.repairReason}))].join('\n\n');
+   JSON.stringify(diagnosticSafe({spec,lastDelivery:astra?request.lastDelivery:undefined,brief:request.brief,ownerMessage:request.ownerMessage,supplements:request.supplements,repairReason:request.repairReason}))].join('\n\n');
   const codex=new NativeBridgeCodex({
    appRoot:this.options.appRoot,socket:this.options.codexSocket,cwd,timeout:this.options.codexTimeout,
-   model:this.options.codexModel,effort:this.options.codexEffort,target:target.kind,
+   astraProcess:this.options.astraProcess,model:astra?astraModel:this.options.codexModel??solModel,effort:astra?astraEffort:this.options.codexEffort,target:target.kind,astra,
   },event=>this.event(active,event));
   active.codex=codex;
   try{
+   if(astra)this.event(active,{role:'owner',title:'主人消息',text:bridgeText(request.ownerMessage,800)});
+   let history:string[]|undefined;
    let feedback='';
    for(;;){
-    this.phase(active,result.codexRetries?'codex_retry':'codex',result.codexRetries?'Codex 返工':'Codex 改码');
+    this.phase(active,result.codexRetries?'codex_retry':'codex',astra?(astra==='discuss'?'astra龙姐 · 只读对话':astra==='windows'?'astra龙姐 · Windows 工作区':'astra龙姐 · 处理开发任务'):result.codexRetries?'Codex 返工':'Codex 改码');
     const task=feedback?prompt+'\n\n返工依据：\n'+feedback:prompt;
     if(!result.codexSessionId){
-     const saved=active.generation===this.conversationGeneration?this.codexThread(threadFile):undefined;
-     result.codexSessionId=await codex.open(active.controller.signal,saved);
-     if(active.generation===this.conversationGeneration&&saved!==result.codexSessionId){
-      writePrivateAtomic(this.options.stateDir,threadFile,JSON.stringify({threadId:result.codexSessionId,updatedAt:Date.now()}));
+     const saved=astra||active.generation===this.conversationGeneration?this.codexThread(threadFile):undefined;
+     // Codex only accepts dynamicTools at thread/start. Keep a legacy conversation until
+     // the first Windows request, then carry forward its recent public exchanges once.
+     const upgrade=astra==='windows'&&saved&&JSON.parse(fs.readFileSync(safePath(this.options.stateDir,threadFile),'utf8')).windowsTools!==1;
+     if(upgrade){
+      const record=this.records.read('codex',saved);
+      if(record?.record.target==='astra')history=record.steps.filter(e=>['owner','assistant','astra'].includes(e.role)&&e.text)
+       .slice(-8).map(e=>e.role+' '+e.text!.slice(0,600));
+      this.event(active,{role:'bridge',title:'启用原生 Windows 工具，旧对话保留在历史中'});
      }
+     try{result.codexSessionId=await codex.open(active.controller.signal,upgrade?undefined:saved);}
+     catch(error){
+      if(!astra||!['DEV_CODEX_WRITER_BUSY','DEV_CODEX_TURN_STILL_RUNNING'].includes(codeOf(error)))throw error;
+      result.outcome='escalated';
+      result.summary={decision:'direct_codex',verdict:'escalate_to_owner',
+       ...(astra==='windows'?{target:'windows_workspace',windowsVerified:false}:{})};
+      result.replyToFeiyu='Astra 的原会话仍被占用，无法确认它已空闲。本次没有启动新任务，原对话和作业断点已保留。';
+      this.event(active,{role:'bridge',title:'Astra 原会话占用中，未重复启动任务'});
+      return result;
+     }
+     if((astra||active.generation===this.conversationGeneration)&&saved!==result.codexSessionId){
+      if(codex.forkedFrom)carryWindowsCheckpoint(this.options.stateDir,codex.forkedFrom,result.codexSessionId);
+      writePrivateAtomic(this.options.stateDir,threadFile,JSON.stringify({threadId:result.codexSessionId,updatedAt:Date.now(),
+       ...(astra?{windowsTools:1,previousThreadId:upgrade?saved:codex.forkedFrom}:{})}));
+     }
+     if(astra)result.conversationId=result.codexSessionId;
      this.saveVerification(active,result.codexSessionId);
     }
+    if(astra==='windows')return await this.astraWindows(request,active,codex,result,history);
     const execution=await codex.turn(task,active.controller.signal);
     await Promise.all(active.steering.values());
     active.controller.signal.throwIfAborted();
+    if(astra){
+     if(execution.code!==0||!execution.output.trim())throw new FishError('DEV_CODEX_TURN_FAILED');
+     result.steered=[...active.steered].map(([source,{turnId}])=>({source,turnId}));
+     result.replyToFeiyu=bridgeText(redact(execution.output),4000)!;
+     const observed=scan(cwd);
+     if(observed.violations.length)throw new FishError('DEV_AGY_UNSAFE_BASELINE');
+     if(!descriptors(before,observed.result).length)return result;
+     if(astra!=='implement')throw new FishError('DEV_CODEX_UNEXPECTED_CHANGE');
+    }
     const {evidence,changed,after,diff,candidate}=target.kind==='inkfishchan_site'?
      await this.verifySite(target.site,before,delta,execution,active):
      await this.verify(cwd,before,target.installed,delta,execution,active);
@@ -956,18 +1185,25 @@ class Bridge {
     const buildPassed=site&&!site.hasLocalBuild?!evidence.violations.length:evidence.build&&evidence.build.code===0&&!evidence.build.timedOut;
     const testPassed=site?!evidence.violations.length:evidence.test&&evidence.test.code===0&&!evidence.test.timedOut;
     const safe=buildPassed&&testPassed&&execution.code===0&&!execution.timedOut&&!evidence.violations.length;
-    result.summary={decision:'delegate_codex',changedFiles:changed.slice(0,250),buildPassed,testPassed};
+    result.summary={decision:astra?'direct_codex':'delegate_codex',changedFiles:changed.slice(0,250),buildPassed,testPassed};
     if(site)Object.assign(result.summary,{target:'inkfishchan_site',siteUrl:inkfishchanSiteUrl,sitePushed:false});
     const followUps=[...active.steered.values()].map(({request})=>request);
     result.steered=[...active.steered.entries()].map(([source,{turnId}])=>({source,turnId}));
-    const reviewInput=JSON.stringify(diagnosticSafe({spec,supplements:request.supplements,followUps,codexRetries:result.codexRetries,verification:evidence,
-     codexNotes:execution.output.slice(-4000),codexError:execution.error}));
-    const reviewed=await this.mainAgy('review',[policy,'审阅候选的差异和独立检查记录，同时考虑主人在改码中送达的补充。验证失败或触及禁区不能批准。交付说明只能陈述实际核对结果。',
-     ...(site?['当前候选是肥鱼的小屋。核对 public/ 白名单、保密和 CSP。批准后由桥接器推送 GitHub，Cloudflare 构建和实际发布尚需等待。']:[]),
-     '结合已返工次数和目前进展，有明确的后续修正就给出返工意见；需要主人决定或无法推进时转交主人。',
-     reviewInput].join('\n\n'),cwd,active);
-    result.conversationId=reviewed.conversationId;
-    const review=reviewed.value as Review;
+    let review:Review;
+    if(astra){
+     // Direct Codex replies are never parsed as review/approval instructions.
+     review={verdict:safe&&candidate.length?'approve':'escalate_to_owner',
+      replyToFeiyu:safe&&candidate.length?result.replyToFeiyu:'候选没有通过独立验收或没有可发布的变更，未上线。'};
+    }else{
+     const reviewInput=JSON.stringify(diagnosticSafe({spec,supplements:request.supplements,followUps,codexRetries:result.codexRetries,verification:evidence,
+      codexNotes:execution.output.slice(-4000),codexError:execution.error}));
+     const reviewed=await this.mainAgy('review',[policy,'审阅候选的差异和独立检查记录，同时考虑主人在改码中送达的补充。验证失败或触及禁区不能批准。交付说明只能陈述实际核对结果。',
+      ...(site?['当前候选是肥鱼的小屋。核对 public/ 白名单、保密和 CSP。批准后由桥接器推送 GitHub，Cloudflare 构建和实际发布尚需等待。']:[]),
+      '结合已返工次数和目前进展，有明确的后续修正就给出返工意见；需要主人决定或无法推进时转交主人。',
+      reviewInput].join('\n\n'),cwd,active);
+     result.conversationId=reviewed.conversationId;
+     review=reviewed.value as Review;
+    }
     const issues=[
      execution.code===0&&!execution.timedOut?'':'Codex 未正常完成'+(execution.timedOut?'（超时）':'（退出码 '+execution.code+'）'),
      evidence.violations.length?'越界改动：'+evidence.violations.join('、'):'',
@@ -1021,12 +1257,74 @@ class Bridge {
   }finally{await codex.close();}
  }
 
+ // Windows work belongs to a task, not to the lifetime of an HTTP socket.
+ // Record the request identity before any side effect. A retry may attach to that
+ // task or read its reply, but cannot turn an uncertain result into a second run.
+ private attachWindows(request:AgyTurnRequest,res:ServerResponse,lookup:boolean){
+  const id=request.taskId,key=hash(JSON.stringify(request)),file=id+'.json';
+  const dir=ownedDirectory(path.join(this.options.stateDir,'windows-results'));
+  const active=this.active?.id===id?this.active.delivery:undefined;
+  if(active){
+   if(active.key!==key)throw new FishError('DEV_AGY_REQUEST_CONFLICT');
+   active.listeners.add(res);
+   res.once('close',()=>active.listeners.delete(res));
+   return;
+  }
+  const stored=safePath(dir,file);
+  if(fs.existsSync(stored)){
+   const saved=JSON.parse(fs.readFileSync(stored,'utf8'));
+   if(saved.key!==key)throw new FishError('DEV_AGY_REQUEST_CONFLICT');
+   if(!saved.value)throw new FishError('DEV_AGY_RESULT_UNCONFIRMED');
+   send(res,saved.value.ok?200:500,saved.value);
+   return;
+  }
+  if(lookup)throw new FishError('DEV_AGY_RESULT_NOT_FOUND');
+  if(this.active)throw new FishError('DEV_AGY_BUSY');
+  writePrivateAtomic(dir,file,JSON.stringify({key}));
+  const listeners=new Set([res]);
+  res.once('close',()=>listeners.delete(res));
+  return {key,dir,file,listeners};
+ }
+
+ private deliverWindows(delivery:WindowsDelivery,value:AgyTurnResult|{ok:false;error:string}){
+  const {dir,file,key,listeners}=delivery;
+  try{writePrivateAtomic(dir,file,JSON.stringify({key,value}));}
+  catch(error){console.warn('Windows result persistence failed',codeOf(error));}
+  for(const listener of listeners)if(!listener.destroyed&&!listener.writableEnded)send(listener,value.ok?200:500,value);
+ }
+
  async handle(req:IncomingMessage,res:ServerResponse){
   if(req.method==='GET'&&req.url==='/v1/status'){
    const active=this.active;
-   const value:AgyStatus={ok:true,busy:!!active,agyBin:this.options.agyBin,codexSocket:this.options.codexSocket,
-    activeTaskId:active?.id,stage:active?.stage,startedAt:active?.startedAt,recentEvents:active?.recentEvents??this.lastEvents,mainConversation:this.mainConversation()};
+   const backend=this.gemini.summary();
+   const activeProvider=active?.target==='neon'?(active.gemini?'gemini_api':backend.provider):undefined;
+   const mainConversation=(activeProvider??backend.provider)==='gemini_api'?this.gemini.history():this.mainConversation();
+   const value:AgyStatus={ok:true,busy:!!active,activeTarget:active?.target,
+    astraThreadId:this.codexThread(astraThreadFile),astraModel,astraEffort,agyBin:this.options.agyBin,codexSocket:this.options.codexSocket,
+    activeTaskId:active?.id,stage:active?.stage,startedAt:active?.startedAt,recentEvents:active?.recentEvents??this.lastEvents,
+    backend,activeProvider,mainConversation:mainConversation?{conversationId:mainConversation.conversationId,updatedAt:mainConversation.updatedAt}:undefined};
    send(res,200,value);
+   return;
+  }
+  if(req.method==='POST'&&(req.url==='/v1/config'||req.url==='/v1/config/test'||req.url==='/v1/config/models')){
+   const config=await body(req),save=req.url==='/v1/config',list=req.url==='/v1/config/models';
+   if(save?!!this.active:this.testingGemini){
+    send(res,409,{ok:false,error:'DEV_AGY_BUSY'});
+    return;
+   }
+   try{
+    if(save){send(res,200,{ok:true,backend:this.gemini.save(config)});return;}
+    const transient=this.gemini.transient(config);
+    this.testingGemini=true;
+    try{
+     const receipt=list?{models:await listGeminiModels(transient)}:{test:await testGeminiConnection(transient)};
+     if(!res.destroyed)send(res,200,{ok:true,...receipt});
+    }
+    finally{this.testingGemini=false;}
+   }catch(error){
+    if(!(error instanceof FishError))throw error;
+    send(res,400,{ok:false,error:codeOf(error)});
+   }
    return;
   }
   if(req.method==='GET'&&req.url==='/v1/records'){
@@ -1034,7 +1332,7 @@ class Bridge {
    return;
   }
   if((req.method==='GET'&&req.url==='/v1/quota')||(req.method==='POST'&&req.url==='/v1/quota/refresh')){
-   if(req.method==='POST'&&!matchesSchema(resetConversationSchema,await body(req))){
+   if(req.method==='POST'&&!matchesSchema(emptyRequestSchema,await body(req))){
     send(res,400,{ok:false,error:'DEV_AGY_INVALID_REQUEST'});
     return;
    }
@@ -1054,11 +1352,14 @@ class Bridge {
    return;
   }
   if(req.method==='POST'&&req.url==='/v1/reset-conversation'){
-   if(!matchesSchema(resetConversationSchema,await body(req))){
+   const input=await body(req) as {target?:DevelopmentTarget};
+   if(!matchesSchema(resetConversationSchema,input)){
     send(res,400,{ok:false,error:'DEV_AGY_INVALID_REQUEST'});
     return;
    }
-   this.resetConversation();
+   const target=input.target??'neon';
+   if(this.active?.target===target){send(res,409,{ok:false,error:'DEV_AGY_BUSY'});return;}
+   this.resetConversation(target);
    send(res,200,{ok:true});
    return;
   }
@@ -1085,21 +1386,27 @@ class Bridge {
    if(!res.destroyed)send(res,200,receipt);
    return;
   }
-  if(req.method!=='POST'||req.url!=='/v1/turn'){
+  const lookup=req.url==='/v1/windows-result';
+  if(req.method!=='POST'||!lookup&&req.url!=='/v1/turn'){
    send(res,404,{ok:false,error:'DEV_AGY_NOT_FOUND'});
    return;
   }
   const request=await body(req) as AgyTurnRequest;
   if(!matchesSchema(turnSchema,request)||!taskIdPattern.test(request.taskId)||
+    (request.target==='astra'?request.mode!=='development':request.access!==undefined)||
     !/^[a-f0-9]{64}$/.test(request.installedRevision)){
    send(res,400,{ok:false,error:'DEV_AGY_INVALID_REQUEST'});
    return;
   }
+  const windows=request.target==='astra'&&request.access==='windows';
+  if(lookup&&!windows)throw new FishError('DEV_AGY_INVALID_REQUEST');
+  const delivery=windows?this.attachWindows(request,res,lookup):undefined;
+  if(windows&&!delivery)return;
   if(this.active){send(res,409,{ok:false,error:'DEV_AGY_BUSY'});return;}
-  const active:Active={id:request.taskId,stage:'triage',startedAt:Date.now(),controller:new AbortController(),recentEvents:[],
+  const active:Active={delivery,id:request.taskId,target:request.target??'neon',stage:'triage',startedAt:Date.now(),controller:new AbortController(),recentEvents:[],
    generation:this.conversationGeneration,steered:new Map(),steering:new Map()};
   this.active=active;
-  res.once('close',()=>{if(!res.writableEnded)active.controller.abort(new FishError('DEV_AGY_CANCELLED'));});
+  if(!delivery)res.once('close',()=>{if(!res.writableEnded)active.controller.abort(new FishError('DEV_AGY_CANCELLED'));});
   try{
    const quota=this.quotaFlight;
    if(quota){
@@ -1107,12 +1414,15 @@ class Bridge {
     await quota.result;
    }
    const value=await this.turn(request,active);
-   if(!res.destroyed)send(res,200,value);
+   active.controller.signal.throwIfAborted();
+   if(delivery)this.deliverWindows(delivery,value);
+   else if(!res.destroyed)send(res,200,value);
   }catch(error){
    const code=codeOf(error);
    this.event(active,{role:'bridge',title:code==='DEV_AGY_CANCELLED'?'已打断':'执行失败',
     text:bridgeText(code==='INTERNAL_ERROR'&&error instanceof Error?error.message:code,600)});
-   throw error;
+   if(delivery)this.deliverWindows(delivery,{ok:false,error:code==='INTERNAL_ERROR'?'DEV_AGY_BRIDGE_FAILED':code});
+   else throw error;
   }finally{
    this.lastEvents=active.recentEvents;
    this.active=undefined;
@@ -1150,7 +1460,7 @@ async function main(){
   agyBin:env.AGY_BIN??'/home/fishops/.local/bin/agy',
   codexSocket:env.CODEX_NATIVE_SOCKET??path.join(homedir(),'.codex/app-server-control/app-server-control.sock'),
   windowsDevSocket:env.FISH_WINDOWS_DEV_SOCKET,
-  codexModel:env.CODEX_NATIVE_MODEL||undefined,codexEffort:env.CODEX_NATIVE_EFFORT||undefined,
+  codexModel:solModel,codexEffort:env.CODEX_NATIVE_EFFORT||'high',
   sourceDir:process.cwd(),
   siteDir:env.AGY_SITE_DIR||undefined,
   nativeAgy:path.join(homedir(),'.gemini/antigravity-cli/brain'),

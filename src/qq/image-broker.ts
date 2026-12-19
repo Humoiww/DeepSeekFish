@@ -15,6 +15,9 @@ import { validateImagePlan,imageFields } from '../web/images.js';
 import { runCodexImage,type ImageRunner } from '../image/codex-smoke.js';
 import { CodexQuotaMonitor } from '../codex/quota.js';
 import { CodexRateLimitError } from '../codex/rate-limit.js';
+import {QQMedia} from './media.js';
+import {WindowsWorkspaceClient,defaultWindowsSocket} from '../windows-workspace/client.js';
+import {workspaceImagePath} from '../windows-workspace/dev-protocol.js';
 import { QQImageLibrary } from './image-library.js';
 import {QQFileLibrary} from './file-library.js';
 import { ExplorationState } from '../exploration/state.js';
@@ -23,13 +26,14 @@ import {decodeVisionBase64,runCodexVision,type VisionRunner} from '../image/code
 import {generatedShortRef} from './image-ref.js';
 import {optionalImageText,safeImageText} from '../image/request-text.js';
 
-/** Only the trusted QQ process can reach this private socket. No shell, paths,
- * login data, quota resets or ordinary Codex tasks are accepted. */
+/** Private QQ and development worker socket. Never accept host filesystem paths. */
 export async function startQQImageBroker(root:string,store:Store,quota:CodexQuotaMonitor,mock=false,runner?:ImageRunner,visionRunner?:VisionRunner){
   const cfg=()=>validateConfig({...loadConfig(root),...JSON.parse(store.getMeta('settings')??'{}'),...readQQSettings(root),codex:false});
   const ledger=new Ledger(store,cfg),socket=qqBrokerSocket(root),active=new Set<Promise<void>>(),controllers=new Set<AbortController>();
   store.db.exec('CREATE TABLE IF NOT EXISTS qq_image_requests(conversation TEXT,message_id TEXT,state TEXT,image_id TEXT,error TEXT,PRIMARY KEY(conversation,message_id))');
   const library=new QQImageLibrary(root,store);
+  const media=new QQMedia(root,store);
+  const windows=new WindowsWorkspaceClient(process.env.FISH_WINDOWS_WORKSPACE_SOCKET||defaultWindowsSocket);
   const files=new QQFileLibrary(root,store,library,{bundledCountdown:true});
   const exploration=new ExplorationState(store,cfg);
   makeDir(root,'runtime/broker');
@@ -49,6 +53,17 @@ export async function startQQImageBroker(root:string,store:Store,quota:CodexQuot
         let body:any;try{body=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new FishError(bytes>16384?'BODY_LIMIT':'INVALID_JSON');}
         if(body?.op!=='vision'&&bytes>16384)throw new FishError('BODY_LIMIT');
         const c=cfg();
+        if(body?.op==='workspace_image'){
+          if(Object.keys(body).some(k=>!['op','conversation','user','path','sha256'].includes(k))||
+            typeof body.user!=='string'||body.conversation!=='private:'+body.user||
+            body.sha256!==undefined&&(typeof body.sha256!=='string'||!/^[a-f0-9]{64}$/.test(body.sha256)))throw new FishError('QQ_BROKER_TARGET_DENIED');
+          const guard=()=>{controller.signal.throwIfAborted();exploration.assertOwner(body.user);};
+          guard();
+          const path=workspaceImagePath(body.path);
+          const original=await windows.readImage(body.user,path,controller.signal,body.sha256,sha=>media.workspaceOriginal(body.user,sha));
+          const image=await media.fromWorkspace(body.user,original,path,guard,body.sha256?'astra':'manual');
+          res.end(JSON.stringify(image));return;
+        }
         if(body?.op==='vision'){
           const worker=['exploration','daily-qzone','activity-chain'].includes(body.user);
           if(!body||Array.isArray(body)||Object.keys(body).some(k=>!['op','conversation','user','images','hint'].includes(k))||
@@ -65,14 +80,14 @@ export async function startQQImageBroker(root:string,store:Store,quota:CodexQuot
             runner:visionRunner??(typeof sharedRunner?.inspectImages==='function'?sharedRunner as VisionRunner:undefined)});
           res.end(JSON.stringify({images:results}));return;
         }
-        if(!body||Object.keys(body).some(k=>!['op','conversation','user','messageId','request','plan','referenceIds','referenceNotes','context','source','offset','fileId'].includes(k))||
+        if(!body||Object.keys(body).some(k=>!['op','conversation','user','messageId','request','plan','referenceIds','withoutReference','referenceNotes','context','source','offset','query','fileId'].includes(k))||
           typeof body.conversation!=='string'||typeof body.user!=='string'||!/^[1-9]\d{0,19}$/.test(body.user)||!c.enabled||!conversationAllowed(c,body.conversation)||
           (body.conversation.startsWith('private:')?body.conversation!=='private:'+body.user:!c.admins.includes(body.user)&&!c.groups.includes(body.conversation)))throw new FishError('QQ_BROKER_TARGET_DENIED');
         if(body.op==='status'){
           await quota.refresh(true);const account=quota.status();
           res.end(JSON.stringify({...qqResources(c,ledger,body.conversation,body.user),gpt:{blocksImages:false,decision:account.decision,reason:account.reason,remainingPercent:account.remaining,updatedAt:account.updatedAt,remainingImages:null}}));return;
         }
-        if(body.op==='list'){res.end(JSON.stringify(library.list(body.conversation,body.user,body.source,body.offset)));return;}
+        if(body.op==='list'){res.end(JSON.stringify(library.list(body.conversation,body.user,body.source,body.offset,body.query)));return;}
         if(body.op==='view'){res.end(JSON.stringify(library.view(body.conversation,body.user,body.referenceIds)));return;}
         if(body.op==='files'){res.end(JSON.stringify(files.list(body.conversation,body.user,body.offset)));return;}
         if(body.op==='file'){res.end(JSON.stringify(files.resolve(body.conversation,body.user,body.fileId)));return;}
@@ -99,7 +114,7 @@ export async function startQQImageBroker(root:string,store:Store,quota:CodexQuot
         const plan=validateImagePlan(body.plan,true);
         const referenceNotes=optionalImageText(body.referenceNotes,'referenceNotes'),context=optionalImageText(body.context,'context');
         const referenceIds=body.referenceIds??[];
-        const blocked=library.missingReferences(body.conversation,body.user,referenceIds,body.request,plan,context);
+        const blocked=library.missingReferences(body.conversation,body.user,referenceIds,body.request,plan,context,body.withoutReference);
         if(blocked){res.end(JSON.stringify(blocked));return;}
         const selected=library.select(body.conversation,body.user,referenceIds);
         const claimed=store.db.prepare('INSERT OR IGNORE INTO qq_image_requests VALUES (?,?,?,?,?)').run(body.conversation,body.messageId,'claimed','','').changes;

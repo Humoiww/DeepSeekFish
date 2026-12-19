@@ -1,9 +1,11 @@
+import type {ReplyFilter} from './queue.js';
 import {ProviderError} from '../diagnostics.js';
 import {request} from 'node:http';
 import {FishError} from '../types.js';
 import {publishInput,publishInputFeedback,type PublishInput} from './posting.js';
 import type {SessionStatus,LoginInput} from './session.js';
 import {moderatorInput,type ModeratorInput} from './moderator.js';
+import {likeInputFeedback,type LikeInput} from './like.js';
 export type TiebaRpc=(action:string,input?:unknown,binary?:Buffer)=>Promise<any>;
 /** Trusted internal capability. The socket returns only normalized reads,
  * status or an ephemeral login screenshot; never cookies or a generic CDP API. */
@@ -13,12 +15,23 @@ export function tiebaRpc(socketPath='/run/deepseekfish-capture.sock'):TiebaRpc{
   const req=request({socketPath,path:'/tieba/'+action,method:'POST',headers:{'content-type':binary?'application/octet-stream':'application/json','content-length':Buffer.byteLength(body),'x-fish-queue-wait':'1',...(binary?{'x-fish-image-metadata':Buffer.from(metadata).toString('base64url')}: {})}},res=>{
    const chunks:Buffer[]=[];let size=0;
    res.on('data',(part:Buffer)=>{size+=part.length;if(size>10000000)res.destroy(new Error('limit'));else chunks.push(part);});
-   res.on('error',()=>reject(new ProviderError('TIEBA_WORKER_RESPONSE_FAILED',{stage:'read_worker_response',operation:action})));
-   res.on('end',()=>{try{const value=JSON.parse(Buffer.concat(chunks).toString());if(value.rpcVersion===1){if(value.error)throw new ProviderError(/^TIEBA_[A-Z_0-9]+$/.test(value.error)?value.error:'TIEBA_WORKER_FAILED',value.feedback??{stage:'capture_worker'});resolve(value.value);return;}if(res.statusCode!==200)throw new FishError(/^TIEBA_[A-Z_0-9]+$/.test(value.error)?value.error:'TIEBA_WORKER_FAILED');resolve(value);}catch(e){reject(e instanceof FishError?e:new FishError('TIEBA_WORKER_RESPONSE_FAILED'));}});
+   const likeUnconfirmed=()=>new ProviderError('TIEBA_LIKE_UNCONFIRMED',{stage:'read_worker_response',operation:action,
+    submissionStatus:'unknown',deliveryStatus:'unconfirmed',requestSent:null,retryScheduled:false});
+   res.on('error',()=>reject(action==='like'?likeUnconfirmed():new ProviderError('TIEBA_WORKER_RESPONSE_FAILED',{stage:'read_worker_response',operation:action})));
+   res.on('end',()=>{
+    try{
+     const value=JSON.parse(Buffer.concat(chunks).toString());
+     if(value.rpcVersion===1&&value.error)throw new ProviderError(/^TIEBA_[A-Z_0-9]+$/.test(value.error)?value.error:'TIEBA_WORKER_FAILED',value.feedback??{stage:'capture_worker'});
+     if(value.rpcVersion!==1&&res.statusCode!==200)throw new FishError(/^TIEBA_[A-Z_0-9]+$/.test(value.error)?value.error:'TIEBA_WORKER_FAILED');
+     const result=value.rpcVersion===1?value.value:value;
+     if(action==='like'&&!result?.deliveryStatus)throw likeUnconfirmed();
+     resolve(result);
+    }catch(e){reject(e instanceof FishError?e:action==='like'?likeUnconfirmed():new FishError('TIEBA_WORKER_RESPONSE_FAILED'));}
+   });
   });req.setTimeout(action==='status'?2000:90000,()=>req.destroy());req.on('error',(e:NodeJS.ErrnoException)=>{
    const before=['ENOENT','ECONNREFUSED','EACCES'].includes(e.code??'');
-   reject(new ProviderError('TIEBA_WORKER_UNAVAILABLE',{stage:before?'connect_capture_worker':'wait_worker_response',operation:action,nativeCode:e.code,
-    ...(['publish','moderator'].includes(action)?{submissionStatus:before?'not_submitted':'unknown',deliveryStatus:before?'failed':'unconfirmed',requestSent:before?false:null}:{})},e));
+   reject(new ProviderError(action==='like'&&!before?'TIEBA_LIKE_UNCONFIRMED':'TIEBA_WORKER_UNAVAILABLE',{stage:before?'connect_capture_worker':'wait_worker_response',operation:action,nativeCode:e.code,
+    ...(['publish','moderator','like'].includes(action)?{submissionStatus:before?'not_submitted':'unknown',deliveryStatus:before?'failed':'unconfirmed',requestSent:before?false:null}:{})},e));
   });req.end(body);
  });
 }
@@ -48,15 +61,16 @@ export class TiebaAccountClient {
  account(){return this.rpc('account');}
  stageImage(requestId:string,imageId:string,bytes:Buffer){return this.rpc('stage-image',{requestId,imageId},bytes);}
  publish(input:PublishInput,requestId:string,authorizedRetryOf?:string){const feedback=publishInputFeedback(input);return feedback?Promise.resolve(feedback):this.rpc('publish',{input:publishInput(input),requestId,...(authorizedRetryOf?{authorizedRetryOf}:{})});}
+ like(input:LikeInput,requestId:string){const feedback=likeInputFeedback(input);return feedback?Promise.resolve(feedback):this.rpc('like',{input,requestId});}
  history(offset=0){return this.rpc('history',{offset});}
  queue(offset=0,activeOnly=false){return this.rpc('queue',{offset,...(activeOnly?{activeOnly}:{})});}
  publicationQueue(){return this.rpc('queue',{publications:true});}
  resumePublicationQueue(expected:{requestId:string;detectedAt:number}){return this.rpc('queue-resume',expected);}
  setPublicationIntervals(intervals:{intervalMs:number;maxIntervalMs:number}){return this.rpc('queue-interval',intervals);}
  cancelQueuedPublication(operationId:string){return this.rpc('queue-cancel',{operationId});}
- async replyQueue(offset=0,activeOnly=false,selectedId?:string){
-  try{return await this.rpc('queue',{offset,...(activeOnly?{activeOnly}:{}),replies:true,...(selectedId?{selectedId}:{})});}
-  catch(error){if(!(error instanceof FishError)||error.code!=='TIEBA_INPUT_INVALID')throw error;return this.queue(offset,activeOnly);}
+ async replyQueue(offset=0,activeOnly=false,selectedId?:string,filter?:ReplyFilter){
+  try{return await this.rpc('queue',{offset,...(activeOnly?{activeOnly}:{}),replies:true,...(selectedId?{selectedId}:{}),...(filter?{filter}:{})});}
+  catch(error){if(filter||!(error instanceof FishError)||error.code!=='TIEBA_INPUT_INVALID')throw error;return this.queue(offset,activeOnly);}
  }
  replies(page=1){return this.rpc('replies',{page});}
  mentions(page=1){return this.rpc('mentions',{page});}

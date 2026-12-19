@@ -15,6 +15,7 @@ import {moderatorInput,ModeratorJournal,type ModeratorWork} from './moderator.js
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {replyScopeForTarget,TiebaReplyTargets} from './reply-target.js';
 import {AppPostFailure} from './app-post.js';
+import {likeInput,TiebaLikeJournal,type LikePlan,type LikeState,type sendTiebaLike} from './like.js';
 
 export interface TiebaIdentity {id:string;name:string}
 export type AccountState='unconfigured'|'needs_check'|'waiting_login'|'logged_in'|'expired'|'check_failed';
@@ -25,6 +26,7 @@ export interface AccountBrowser {
  bindOperationSignal?(signal?:AbortSignal):void;cancel?(reason?:unknown):void;operationInfo?():Record<string,unknown>;
  login():Promise<void>;loginInfo?():Promise<NonNullable<SessionStatus['loginPage']>>;identity():Promise<TiebaIdentity|null>;frame(format?:'png'|'jpeg',quality?:number):Promise<Buffer>;input(value:LoginInput):Promise<void>;
  read(url:string):Promise<any>;deletion?(postId:string,threadId:string):Promise<SystemDeletion|null>;replies?(page:number):Promise<TiebaReplyPage>;mentions?(page:number):Promise<ReturnType<typeof mentionPage>>;followed?(userId:string):Promise<FollowedForum[]>;sendPost?(request:ReturnType<typeof postingRequest>):Promise<{id:string;url:string;receipt?:Record<string,unknown>}>;close():Promise<void>;
+ like?(plan:LikePlan,beforeSend?:()=>void):ReturnType<typeof sendTiebaLike>;
  prepareWebPost?(request:ReturnType<typeof postingRequest>):Promise<unknown>;submitWebPost?(beforeWrite:()=>void,onOutcome:(outcome:WebOutcome)=>void,onProgress?:(receipt:Record<string,unknown>)=>void):Promise<{id:string;url:string;receipt:Record<string,unknown>}>;
  isWebPublishInput?(input:LoginInput):Promise<boolean>;
  holdForInteraction?():void;
@@ -183,6 +185,46 @@ export class TiebaSessionManager {
    const result=await work(this.browser!,who);this.current.lastError=null;this.save();return result;
   }finally{if(!this.interactiveOpen())await this.stop();}
  });}
+ async like(raw:unknown,requestId:string){
+  const plan=likeInput(raw);
+  if(typeof requestId!=='string'||!requestId||requestId.length>240||/[\r\n\0]/.test(requestId))throw new FishError('TIEBA_REQUEST_ID_INVALID');
+  const base={requestId,url:plan.targetUrl,scope:plan.scope,retryScheduled:false};
+  const preview={...base,mode:'preview',liked:false,skipped:true,requestSent:false,deliveryStatus:'skipped',notice:'预演记录，本次没有向贴吧点赞。'};
+  if(this.policy().mode==='preview')return preview;
+  return this.usingAccount('like',async(browser,who)=>{
+   const policy=this.policy();
+   if(policy.mode==='preview')return preview;
+   if(policy.accountId!==who.id)throw new FishError('TIEBA_ACCOUNT_NOT_AUTHORIZED');
+   if(!browser.like)throw new FishError('TIEBA_LIKE_UNAVAILABLE');
+   const journal=new TiebaLikeJournal(this.dir);
+   try{
+    this.checkActive();
+    const reservation=journal.begin(who.id,plan,this.now());
+    if(reservation.prior)return {...base,...reservation.prior,
+     ...(reservation.prior.deliveryStatus==='unconfirmed'?{error:'TIEBA_LIKE_UNCONFIRMED'}:{})};
+    const attempt=reservation.attempt;
+    let result:Record<string,unknown>,state:LikeState='confirmed',unspent=false;
+    try{
+     result={...base,...await browser.like(plan,()=>{
+      this.checkActive();
+      const current=this.policy();
+      if(current.mode!=='live'||current.accountId!==who.id)
+       throw new AppPostFailure('TIEBA_ACCOUNT_NOT_AUTHORIZED',{transport:'app_agree',notSubmitted:true});
+      journal.markSent(who.id,attempt,this.now());
+     })};
+    }catch(error){
+     const provider=error instanceof AppPostFailure?error:undefined,receipt=provider?.receipt;
+     unspent=receipt?.notSubmitted===true;
+     const code=provider?.code??'TIEBA_LIKE_UNCONFIRMED';
+     state=code==='TIEBA_LIKE_CHALLENGE'?'challenge':unspent||code==='TIEBA_LIKE_REJECTED'?'failed':'unconfirmed';
+     result={...base,liked:state==='unconfirmed'?null:false,deliveryStatus:state==='unconfirmed'?'unconfirmed':'failed',
+      requestSent:unspent?false:receipt?.responseKind==='json'||receipt?.responseKind==='unexpected'?true:null,error:code,...(receipt?{receipt}:{})};
+    }
+    journal.finish(who.id,plan,state,result,this.now(),unspent?attempt:undefined);
+    return result;
+   }finally{journal.close();}
+  });
+ }
  async account(){return this.usingAccount('account',async(browser,who)=>{
   if(!browser.followed)throw new FishError('TIEBA_FOLLOW_LIST_UNAVAILABLE');
   const following=await browser.followed(who.id);let mode='unconfigured';try{mode=this.policy().mode;}catch{}

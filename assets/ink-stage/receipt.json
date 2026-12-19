@@ -1,0 +1,21 @@
+{
+  "project": "样片·墨水口供",
+  "width": 1920,
+  "height": 1080,
+  "durationMs": 12000,
+  "frameCount": 360,
+  "fps": 30,
+  "rate": 48000,
+  "outputs": [
+    {
+      "path": "out/preview.mp4",
+      "bytes": 9870988,
+      "sha256": "4c3d11a79e7ecd05941ea7a90a1d8dcec854bece44e82a2891f7db884a14a2b3"
+    },
+    {
+      "path": "out/storyboard.png",
+      "bytes": 4193257,
+      "sha256": "d7e88637931c4836b2e6571bc84ac72f26b0b7386dab7d4b89ec954b7eb33147"
+    }
+  ]
+}

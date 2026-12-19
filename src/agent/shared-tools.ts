@@ -4,19 +4,21 @@ import {qqSpeakerLabel,type QQSpeakers} from '../qq/speaker.js';
 import {conversationAllowed,type Config} from '../config.js';
 import {groupName} from '../memory/group-names.js';
 import {readCuriosity} from '../exploration/state.js';
+import {PersonalPlans} from '../memory/personal-plans.js';
 import {noteTime} from '../tieba/daily-post.js';
 import type {ExternalPeople} from '../memory/external-people.js';
 import fs from 'node:fs';
 import {validateImagePlan} from '../web/images.js';
 import {MAX_IMAGE_REFERENCES} from '../image/limits.js';
 import {optionalImageText} from '../image/request-text.js';
-import {errorDiagnostic,ProviderError} from '../diagnostics.js';
+import {diagnosticSafe,errorDiagnostic,ProviderError} from '../diagnostics.js';
 import {knowledgeSnapshot, updateKnowledge} from '../memory/knowledge.js';
 import {invalidRecall, type MemoryJournal} from '../memory/journal.js';
 import {memoryIndexTools, runMemoryIndexTool} from '../memory/index.js';
 import {EXPERIENCE_CATEGORIES,SelfExperienceStore,selfExperienceSettings} from '../memory/self-experiences.js';
 import type {PersonMemory} from '../memory/people.js';
 import type {QzoneMemory} from '../memory/qzone.js';
+import {QQImageClient} from '../qq/image-client.js';
 import type {QQImageLibrary} from '../qq/image-library.js';
 import type {QQMedia} from '../qq/media.js';
 import type {ForwardRecords} from '../qq/forward.js';
@@ -27,6 +29,7 @@ import {TiebaAccountClient} from '../tieba/client.js';
 import {annotateTiebaMentions,annotateTiebaReplies} from '../tieba/reply-badge.js';
 import {stageTiebaAttachments, TIEBA_IMAGE_COUNT} from '../tieba/images.js';
 import {publishInput, publishSectionFeedback, tiebaTools, trackTiebaPublication, recordTiebaKaomoji, type PublishInput} from '../tieba/posting.js';
+import {likeInputFeedback} from '../tieba/like.js';
 import {tiebaSectionSettings} from '../tieba/section-settings.js';
 import type {BigFishPostingSections} from '../tieba/sections.js';
 import {codeOf, FishError, type ChatPart, type Message, type ModelTool} from '../types.js';
@@ -37,6 +40,9 @@ import {executeWorkspaceTool,isWorkspaceTool,workspaceAllowed,type WorkspaceTool
 import {bilibiliAllowed,bilibiliImageLimit,dynamicInput,isBilibiliTool} from '../bilibili/tools.js';
 import {isBilibiliVideoTool,videoToolsAllowed,type VideoToolAccess} from '../bilibili/video-tools.js';
 import {isSingingTool,singingAllowed,type SingingAccess} from '../singing/tools.js';
+import {isVideoStudioTool,videoStudioAllowed,type VideoStudioAccess} from '../video-studio/tools.js';
+import {studioPrivacy} from '../video-studio/service.js';
+import {object} from '../windows-workspace/protocol.js';
 import {qqAskChannel,type AskGptService} from '../ask-gpt/service.js';
 import {isAskGptTool,runAskGptTool} from '../ask-gpt/tools.js';
 import {bilibiliToolRequestId,callBilibiliTool,stageBilibiliImage} from '../bilibili/client.js';
@@ -63,12 +69,14 @@ export async function allowedTiebaTools(tieba: TiebaAccountClient): Promise<Mode
 }
 
 export function imageToolPlan(args:Record<string,any>){
- const {messageToQQ:_,remark:_legacy,referenceIds,referenceNotes,...fields}=args;
+ const {messageToQQ:_,remark:_legacy,referenceIds,referenceNotes,withoutReference,...fields}=args;
  if(!Array.isArray(referenceIds)||referenceIds.length>MAX_IMAGE_REFERENCES||
     referenceIds.some(id=>typeof id!=='string'||!id.trim()||id.length>180)||new Set(referenceIds).size!==referenceIds.length){
   throw toolArgumentError('referenceIds','请填写最多 5 个不同的图片 ID 或短号，无需参考时填 []。');
  }
- return {referenceIds:referenceIds as string[],plan:validateImagePlan(fields,true),referenceNotes:optionalImageText(referenceNotes,'referenceNotes')};
+ if(withoutReference!==undefined&&(typeof withoutReference!=='boolean'||withoutReference&&referenceIds.length))
+  throw toolArgumentError('withoutReference','从零画请填 true 并清空 referenceIds，附图时省略此项。');
+ return {withoutReference,referenceIds:referenceIds as string[],plan:validateImagePlan(fields,true),referenceNotes:optionalImageText(referenceNotes,'referenceNotes')};
 }
 
 export function memeToolIds(args:Record<string,any>):string[]{
@@ -122,6 +130,7 @@ interface SharedOptions {
  workspace?:WorkspaceToolAccess;
  video?:VideoToolAccess;
  singing?:SingingAccess;
+ videoStudio?:VideoStudioAccess;
  askGpt?:AskGptService;
  askExploration?:boolean;
  bilibiliOwner?:()=>string|undefined;
@@ -137,10 +146,11 @@ interface SharedOptions {
  guard: ()=>void;
  onDiagnostic?: (error:ReturnType<typeof errorDiagnostic>)=>void;
  onQzonePage?: (person:string,snapshot:Awaited<ReturnType<QzoneMemory['read']>>)=>void;
+ beforePublish?: (name:'like_tieba'|'publish_tieba')=>void;
  reservePublication?: (input:PublishInput,callId:string)=>string|undefined;
  collectOriginal?: (message:Message,imageId:string)=>Promise<Buffer>;
  view: (message:Message,imageIds:string[])=>ViewedImages|Promise<ViewedImages>;
- listImages: (message:Message,source:any,offset:number)=>unknown;
+ listImages: (message:Message,source:any,offset:number,query?:string)=>unknown;
  listFiles: (message:Message,offset:number)=>unknown;
 }
 
@@ -240,6 +250,14 @@ export class SharedTools {
    return out(visible);
   }
   if(hasNurseryToken(args))throw new FishError('NURSERY_TOKEN_DISCLOSURE');
+  if(name==='personal_plan'){
+   const config=o.cfg?.();
+   if(!o.experienceChannel||!config?.enabled||!conversationAllowed(config,m.group)||m.group!=='private:'+m.user||
+      o.experienceOwner?.()!==m.user)throw new FishError('TOOL_NOT_ALLOWED');
+   o.guard();validateToolArguments(tool,args);
+   const scope=o.experienceChannel==='qq_private'?'private':'explore';
+   return out(new PersonalPlans(o.store,m.user,scope).execute(args,privateQQNumbers(config,m.user,o.identity.self)));
+  }
   if(isAskGptTool(name)){
    const channel=o.askExploration?'exploration':qqAskChannel(o.cfg?.(),m.group);
    const guard=()=>{
@@ -249,6 +267,33 @@ export class SharedTools {
    guard();validateToolArguments(tool,args);
    if(!o.askGpt||!channel)throw new FishError('TOOL_NOT_ALLOWED');
    return out(await runAskGptTool(o.askGpt,name,args,{channel,turn:this.askTurn,signal:o.signal,privacy,guard}));
+  }
+  if(isVideoStudioTool(name)){
+   const studio=o.videoStudio;
+   const guard=()=>{
+    o.guard();
+    if(!videoStudioAllowed(o.cfg?.(),studio,m))throw new FishError('TOOL_NOT_ALLOWED');
+   };
+   guard();validateToolArguments(tool,args);
+   if(!studio||!o.cfg)throw new FishError('TOOL_NOT_ALLOWED');
+   const access={key:requestId(),signal:o.signal,guard,privacy:studioPrivacy(o.cfg(),o.store,m.user,o.identity.self,privacy)};
+   if(name==='video_studio_render')return studio.service.render(m.user,args,access);
+   if(name==='video_studio_status')return studio.service.status(m.user,args,access);
+   if(name==='video_studio_deliver'){
+    if(studio.allowDelivery?.()===false)throw new FishError('VIDEO_STUDIO_DELIVERY_NOT_REQUESTED');
+    return studio.service.deliver(m,args,access,o.memoryOrigin);
+   }
+   let generation;
+   if(args.op==='generate'){
+    if(!o.cfg().images||studio.allowImages?.()===false)throw new FishError('IMAGE_DISABLED');
+    if(!object(args.generation)||Object.hasOwn(args.generation,'messageToQQ')||Object.hasOwn(args.generation,'remark'))
+     throw new FishError('VIDEO_STUDIO_INVALID_INPUT');
+    const imageDescription=JSON.stringify(args.generation);
+    if(diagnosticSafe(imageDescription)!==imageDescription)throw new FishError('VIDEO_STUDIO_PRIVATE_DATA');
+    access.privacy.text(imageDescription);
+    generation=imageToolPlan({...args.generation,referenceIds:args.generation.referenceIds??[]});
+   }
+   return studio.service.asset(m,args,access,generation);
   }
   if(isSingingTool(name)){
    const singing=o.singing;
@@ -304,6 +349,14 @@ export class SharedTools {
   if(isWorkspaceTool(name)){
    if(!o.workspace||!workspaceAllowed(o.cfg?.(),o.workspace,m))throw new FishError('WINDOWS_WORKSPACE_NOT_ALLOWED');
    o.guard();
+   if(name==='win_workspace_image'){
+    validateToolArguments(tool,args);
+    const saved=await new QQImageClient(o.root).importWorkspace(m.user,args.path,o.signal);
+    o.guard();
+    if(!workspaceAllowed(o.cfg?.(),o.workspace,m))throw new FishError('WINDOWS_WORKSPACE_NOT_ALLOWED');
+    const viewed=await this.viewImages(m,[saved.id]);
+    return out({...saved,images:viewed.result.images},viewed.parts,viewed.viewedIds);
+   }
    return out(await executeWorkspaceTool(o.workspace.client,m.user,name,args,requestId(),o.signal));
   }
   const privateAccess=()=>{const c=o.cfg?.();return m.group==='private:'+m.user&&!!c?.enabled&&conversationAllowed(c,m.group);};
@@ -327,6 +380,15 @@ export class SharedTools {
    if(!privateAccess()||!o.cfg?.().groupChatSearch)throw new FishError('CONVERSATION_NOT_ALLOWED');
    validateToolArguments(tool,args);return out(listConversations(o.store,o.cfg!(),m.user));
   }
+  if(name==='like_tieba'){
+   if(!o.searchEnabled())throw new FishError('SEARCH_DISABLED');
+   const feedback=likeInputFeedback(args);if(feedback)return out(feedback);
+   validateToolArguments(tool,args);
+   o.guard();o.beforePublish?.(name);
+   const config=o.cfg?.();
+   if(config&&(!config.enabled||!conversationAllowed(config,m.group)))throw new FishError('TOOL_NOT_ALLOWED');
+   return out(await this.account.like(args,requestId()));
+  }
   if(name==='publish_tieba'){
    if(!o.searchEnabled())throw new FishError('SEARCH_DISABLED');
    const id=requestId();
@@ -341,6 +403,7 @@ export class SharedTools {
      await stageTiebaAttachments(o.root,input.imageIds,selection,(imageId,bytes)=>this.account.stageImage(id,imageId,bytes),o.signal);
     }
     o.guard();
+    o.beforePublish?.(name);
     const authorizedRetryOf=o.reservePublication?.(input,callId);
     if(input.action==='thread'&&input.forumId===this.sections?.forum.id)this.sections=undefined;
     return this.account.publish(input,id,authorizedRetryOf);
@@ -464,7 +527,7 @@ export class SharedTools {
     return out(await o.listFiles(m,args.offset??0));
    case 'list_images':
     validateToolArguments(tool,args);
-    return out(await o.listImages(m,args.source??'all',args.offset??0));
+    return out(await o.listImages(m,args.source??'all',args.offset??0,args.query));
    case 'view_images':
     validateToolArguments(tool,args);
     if(!Array.isArray(args.imageIds)||!args.imageIds.length)throw toolArgumentError('imageIds','请填写包含至少一个图库图片 ID 的数组。');

@@ -15,8 +15,8 @@ export class BridgeSync{
  }
 
  async refreshStatus(){
-  const {busy,activeTaskId,stage,startedAt,recentEvents,mainConversation}=await this.client.status();
-  const view:BridgeView={ok:true,busy,activeTaskId,stage,startedAt,recentEvents,mainConversation,updatedAt:Date.now()};
+  const {busy,activeTarget,astraThreadId,astraModel,astraEffort,activeTaskId,stage,startedAt,recentEvents,mainConversation,backend,activeProvider}=await this.client.status();
+  const view:BridgeView={ok:true,busy,activeTarget,astraThreadId,astraModel,astraEffort,activeTaskId,stage,startedAt,recentEvents,mainConversation,backend,activeProvider,updatedAt:Date.now()};
   writePrivateAtomic(this.root,bridgeViewDir+'/status.json',JSON.stringify(view));
   this.status=view;
  }
@@ -38,7 +38,7 @@ export class BridgeSync{
   this.syncing=true;
   try{
    const indexPath=bridgeViewDir+'/index.json';
-   const previous=readDevelopmentJson<BridgeRecordSummary[]>(this.root,indexPath)??[];
+   const previous=readDevelopmentJson<(BridgeRecordSummary&{projection?:number})[]>(this.root,indexPath)??[];
    const key=(entry:BridgeRecordSummary)=>entry.kind+'-'+entry.id;
    const known=new Map(previous.map(entry=>[key(entry),entry]));
    const summaries=(await this.client.records(AbortSignal.any([signal,AbortSignal.timeout(5000)]))).records;
@@ -47,7 +47,7 @@ export class BridgeSync{
     signal.throwIfAborted();
     if(!isBridgeRecordKind(entry.kind)||!taskIdPattern.test(entry.id)||next.filter(record=>record.kind===entry.kind).length>=20)continue;
     const file=bridgeViewDir+'/'+key(entry)+'.json',old=known.get(key(entry));
-    if(old?.updatedAt===entry.updatedAt&&old.bytes===entry.bytes&&fs.existsSync(safePath(this.root,file))){
+    if(old?.updatedAt===entry.updatedAt&&old.bytes===entry.bytes&&(entry.target!=='astra'||old.projection===2)&&fs.existsSync(safePath(this.root,file))){
      next.push(old);
      continue;
     }
@@ -56,7 +56,8 @@ export class BridgeSync{
      const json=JSON.stringify(detail);
      if(detail.record.kind!==entry.kind||detail.record.id!==entry.id||Buffer.byteLength(json)>maxRecordBytes)continue;
      writePrivateAtomic(this.root,file,json);
-     next.push(detail.record);
+     const summary=entry.target==='astra'?{...detail.record,projection:2}:detail.record;
+     next.push(summary);
     }catch{
      signal.throwIfAborted();
      if(old&&fs.existsSync(safePath(this.root,file)))next.push(old);

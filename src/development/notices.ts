@@ -4,7 +4,7 @@ import {hasToolMarkup} from '../agent/tool-protocol.js';
 import type {OneBotTransport} from '../qq/onebot.js';
 import {redact,type Store} from '../storage/db.js';
 import {codeOf,FishError,type Message} from '../types.js';
-import {neonNoticePrefix} from './jobs.js';
+import {noticePrefixes} from './jobs.js';
 
 type Notice={id:string;text:string;spoken:string;state:'ready'|'sending';attempt:number|null;speech_attempts:number};
 type Narration=Pick<Notice,'id'|'text'|'speech_attempts'>;
@@ -25,10 +25,10 @@ function nextNotice(db:DatabaseSync,now:number,id:string|null=null){
  return db.prepare(`SELECT n.id,n.text,n.spoken,n.state,n.attempt,n.speech_attempts FROM notices n WHERE
   (? IS NULL OR n.id=?) AND
   ((n.state='sending' AND n.attempt<=?) OR (n.state='ready' AND n.spoken IS NOT NULL)) AND
-  (n.id NOT LIKE 'neon:%' OR n.state='sending' OR NOT EXISTS (
-   SELECT 1 FROM notices t WHERE t.id='terminal:'||substr(n.id,6) AND t.state='ready' AND t.spoken IS NULL
+  ((n.id NOT LIKE 'neon:%' AND n.id NOT LIKE 'astra:%') OR n.state='sending' OR NOT EXISTS (
+   SELECT 1 FROM notices t WHERE t.id='terminal:'||substr(n.id,instr(n.id,':')+1) AND t.state='ready' AND t.spoken IS NULL
   )) AND (n.id NOT LIKE 'terminal:%' OR NOT EXISTS (
-   SELECT 1 FROM notices a WHERE a.id='neon:'||substr(n.id,10) AND a.state IN ('ready','sending')
+   SELECT 1 FROM notices a WHERE a.id IN ('neon:'||substr(n.id,10),'astra:'||substr(n.id,10)) AND a.state IN ('ready','sending')
   ))
   ORDER BY n.created,n.rowid LIMIT 1`).get(id,id,now-10000) as Notice|undefined;
 }
@@ -41,7 +41,7 @@ export async function reportDevelopmentNotices({db,shared,transport,owner,privac
  if(!row)return;
  const group='private:'+owner;
  const send=async(row:Notice)=>{
-  const neon=row.id.startsWith('neon:');
+  const prefix=row.id.startsWith('astra:')?noticePrefixes.astra:row.id.startsWith('neon:')?noticePrefixes.neon:undefined;
   const target:Message={id:'development:'+row.id,group,user:owner,text:'',at:now(),event:'ordinary',mentioned:false};
   const update=(state:string,attempt:number)=>db.prepare("UPDATE notices SET state=? WHERE id=? AND state='sending' AND attempt=?")
    .run(state,row.id,attempt);
@@ -52,7 +52,7 @@ export async function reportDevelopmentNotices({db,shared,transport,owner,privac
    update('confirmed',at);
   };
   if(row.state==='sending'){
-   const text=neon?row.spoken:redact(row.spoken??row.text),at=row.attempt!;
+   const text=prefix?row.spoken:redact(row.spoken??row.text),at=row.attempt!;
    const archived=shared.db.prepare("SELECT 1 FROM messages WHERE id=? AND grp=? AND usr='DeepSeekFish' AND text=?")
     .get(target.id,group,text);
    if(archived||await transport.privateTextReceipt(target,text,at))confirm(at,text);
@@ -61,12 +61,13 @@ export async function reportDevelopmentNotices({db,shared,transport,owner,privac
   }
   let text:string;
   try{
-   const guard=privacy(row.id,neon?row.text:undefined);
-   if(neon){
-    if(!row.spoken.startsWith(neonNoticePrefix)||!row.spoken.endsWith('_'))throw new FishError('DEV_ERROR_NARRATION_INVALID');
-    const quote=guard.hideText(redact(row.spoken.slice(neonNoticePrefix.length,-1)));
+   const guard=privacy(row.id,prefix?row.text:undefined);
+   if(prefix){
+    if(!row.spoken.startsWith(prefix)||!row.spoken.endsWith('_'))throw new FishError('DEV_ERROR_NARRATION_INVALID');
+    const quote=guard.hideText(redact(row.spoken.slice(prefix.length,-1)));
+    if(!quote.trim()||hasToolMarkup(quote))throw new FishError('DEV_ERROR_NARRATION_INVALID');
     guard.text(quote);
-    text=neonNoticePrefix+quote+'_';
+    text=prefix+quote+'_';
    }else{
     text=redact(row.spoken);
     if(!text.trim()||hasToolMarkup(text))throw new FishError('DEV_ERROR_NARRATION_INVALID');
@@ -74,9 +75,9 @@ export async function reportDevelopmentNotices({db,shared,transport,owner,privac
    }
   }catch(error){
    if(!isPromptNumberBlocked(error)&&codeOf(error)!=='DEV_ERROR_NARRATION_INVALID')throw error;
-   if(neon){
+   if(prefix){
     db.prepare("UPDATE notices SET state='failed' WHERE id=? AND state='ready'").run(row.id);
-    console.warn('Development Neon notification blocked '+row.id);
+    console.warn('Development quote notification blocked '+row.id);
     return true;
    }
    db.prepare("UPDATE notices SET narrate=1,spoken=NULL,state=? WHERE id=? AND state='ready'")
@@ -98,8 +99,8 @@ export async function reportDevelopmentNotices({db,shared,transport,owner,privac
   confirm(at,text);
   return true;
  };
- if(await send(row)&&row.id.startsWith('neon:')){
-  const terminal=nextNotice(db,now(),'terminal:'+row.id.slice('neon:'.length));
+ if(await send(row)&&/^(?:neon|astra):/.test(row.id)){
+  const terminal=nextNotice(db,now(),'terminal:'+row.id.slice(row.id.indexOf(':')+1));
   if(terminal)await send(terminal);
  }
 }

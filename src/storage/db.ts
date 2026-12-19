@@ -62,7 +62,7 @@ export class Store {
   close(): void { this.db.close(); }
 }
 export function redact(text: string): string {
-  return text.replace(/\bsk-[a-zA-Z0-9_-]{8,}/g, '[REDACTED]').replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
+  return text.replace(/AIza[0-9A-Za-z_-]{20,}|\bsk-[a-zA-Z0-9_-]{8,}/g, '[REDACTED]').replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
     .replace(/((?:api[_-]?key|app[_-]?secret|access[_-]?token|password)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]');
 }
 /** Keep only the names reported by QQ, bounded and separate from message text. */

@@ -21,6 +21,7 @@
 | [NapCat / OneBot 接入](qq-onebot.md) | 个人 QQ 登录、私聊／群聊授权、@ 与关键词唤醒 |
 | [QQ 人格与原生工具](qq-personality-tools.md) | 模型选择工具、身份、图片生成与消息回传 |
 | [记忆与人格](memory-persona.md) | 人格分块、近期上下文、按日期归档和历史检索 |
+| [Windows 工作区](windows-workspace.md) | Worker 能力、Astra 建模、图库同步、唱歌、视频剪辑与成品访问 |
 | [图片与表情包](qq-media.md) | 静图／动图解析、收藏、图库与发送 |
 | [媒体隔离](qq-media-isolation.md) | 媒体解码和私有运行边界 |
 | [文件发送](qq-files.md) | 图库文件与普通附件的发送范围及回执 |

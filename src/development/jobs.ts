@@ -4,15 +4,15 @@ import {randomUUID,randomBytes} from 'node:crypto';
 import {FishError} from '../types.js';
 import type {Tree} from './workspace.js';
 import type {Answers,Question} from './clarification.js';
-import type {DevelopmentIntent} from './intake.js';
+import {namedDeveloper,type DevelopmentIntent,type DevelopmentTarget} from './intake.js';
 import {redact,type Store} from '../storage/db.js';
 import type {AgyDelivery,AgyStage,AgyTurnResult} from './agy-bridge-types.js';
 
-export type Request={source:string;messageId:string;text:string;at:number;taskRef?:string;intent?:DevelopmentIntent;activityChainId?:string};
+export type Request={source:string;messageId:string;text:string;at:number;taskRef?:string;privateOwner?:boolean;intent?:DevelopmentIntent;activityChainId?:string};
 export type Trial={entry:'web'|'qq';text:string;mode?:'chat'|'agent';turns?:{tool?:string;args?:unknown;reply?:string}[];expected:string};
 export type Job={
  id:string;owner:string;grant:string;version:number;requests:Request[];
- backend?:'agy'|'codex';agyStage?:AgyStage;codexRetries?:number;agySummary?:AgyTurnResult['summary'];
+ target?:DevelopmentTarget;backend?:'agy'|'codex';agyStage?:AgyStage;codexRetries?:number;agySummary?:AgyTurnResult['summary'];
  goal:string;criteria:string[];phase:'code'|'candidate'|'deploy'|'live'|'done'|'blocked'|'cancelled';
  created:number;modified:number;base?:Tree;thread?:string;threadPending?:boolean;priorTurn?:string|null;turn?:string;turnVersion?:number;
  workspaceId?:string; mode?:'question'; // Historical records from the old question-only path.
@@ -28,12 +28,16 @@ export type Job={
  reason?:string;report?:string;
 };
 export type Lease={id:string;grant:string;version:number};
-export const neonNoticePrefix='Neon猫猫:_';
+export const noticePrefixes={neon:'Neon猫猫:_',astra:'astra龙姐:_'};
+export const developerName=(job?:Job)=>job?.target==='astra'?'astra龙姐':job?.backend==='agy'?'Neon小猫':'Codex';
 const terminal=(job:Job)=>['done','blocked','cancelled'].includes(job.phase);
 const pendingIncoming='handled IS NULL AND requested IS NOT NULL';
 const incomingAction="json_extract(body,'$.intent.action')";
 const ordinarySend=`${incomingAction}<>'cancel' AND json_extract(body,'$.activityChainId') IS NULL
  AND substr(json_extract(body,'$.intent.brief'),1,length('[activity-chain:'))<>'[activity-chain:'`;
+// Missing targets are pre-Astra Neon messages. Never mix read-only questions with edits.
+const incomingTarget="coalesce(json_extract(body,'$.intent.target'),'neon')";
+const incomingAccess="coalesce(json_extract(body,'$.intent.access'),'discuss')";
 const incomingOrder="ORDER BY coalesce(json_extract(body,'$.at'),requested),requested,rowid";
 function queuedRequest(body:unknown):Request{
  const request=JSON.parse(String(body)) as Request;
@@ -91,6 +95,18 @@ export class Jobs{
  tx<T>(work:()=>T){this.db.exec('BEGIN IMMEDIATE');try{const value=work();this.db.exec('COMMIT');return value;}catch(error){this.db.exec('ROLLBACK');throw error;}}
  record(request:Request){this.db.prepare('INSERT OR IGNORE INTO incoming(source,body,received) VALUES (?,?,?)').run(request.source,JSON.stringify(request),Date.now());}
  request(source:string,at:number,intent:DevelopmentIntent){
+  const row=this.db.prepare('SELECT body FROM incoming WHERE source=? AND handled IS NULL AND requested IS NULL').get(source);
+  if(!row)return;
+  const original=queuedRequest(row.body);
+  const chain=original.activityChainId||intent.action==='send'&&intent.brief.startsWith('[activity-chain:');
+  const target=chain?'neon':namedDeveloper(original.text)??'neon';
+  if(intent.action==='send'&&intent.access==='windows'&&(target!=='astra'||!original.privateOwner)){
+   this.handled(original);
+   this.notify('source:'+source,'Windows 软件操作只接受主人私聊点名 Astra 的请求。');
+   return;
+  }
+  intent={...intent,target};
+  if(intent.action==='send')intent.access=target==='astra'?intent.access??'discuss':undefined;
   this.db.prepare("UPDATE incoming SET requested=?,body=json_set(body,'$.intent',json(?)) WHERE source=? AND handled IS NULL AND requested IS NULL")
    .run(at,JSON.stringify(intent),source);
  }
@@ -115,15 +131,19 @@ export class Jobs{
  pruneUnrequested(now:number){
   return this.db.prepare('DELETE FROM incoming WHERE requested IS NULL AND received<? RETURNING source').all(now-3600000).map(row=>String(row.source));
  }
- pending(kind:'all'|'cancel'|'send'='all'):Request|undefined{
+ pending(kind:'all'|'cancel'|'send'='all',running?:Job):Request|undefined{
   const filter=kind==='all'?'':kind==='cancel'?` AND ${incomingAction}='cancel'`:` AND ${ordinarySend}`;
-  const row=this.db.prepare(`SELECT body FROM incoming WHERE ${pendingIncoming}${filter} ${incomingOrder} LIMIT 1`).get();
+  const first=running?.requests[0].intent;
+  const row=this.db.prepare(`SELECT body FROM incoming WHERE ${pendingIncoming}${filter}
+   ${running?`AND ${incomingTarget}=? AND ${incomingAccess}=?`:''} ${incomingOrder} LIMIT 1`)
+   .get(...(running?[running.target??'neon',first?.action==='send'?first.access??'discuss':'discuss']:[]));
   return row?queuedRequest(row.body):undefined;
  }
  createPending(owner:string,request:Request,backend?:Job['backend']){
   const action=request.intent;
   if(action?.action!=='send')throw new FishError('DEV_ACTION_INVALID');
-  const rows=this.db.prepare(`SELECT body FROM incoming WHERE ${pendingIncoming} AND ${ordinarySend} ${incomingOrder}`).all();
+  const rows=this.db.prepare(`SELECT body FROM incoming WHERE ${pendingIncoming} AND ${ordinarySend}
+   AND ${incomingTarget}=? AND ${incomingAccess}=? ${incomingOrder}`).all(action.target??'neon',action.access??'discuss');
   const ordinary=rows.map(row=>queuedRequest(row.body));
   const requests=ordinary.some(item=>item.source===request.source)?ordinary:[request];
   const first=requests[0].intent;
@@ -139,6 +159,9 @@ export class Jobs{
    const row=this.db.prepare(`SELECT body FROM incoming WHERE source=? AND ${pendingIncoming} AND ${ordinarySend}`).get(source);
    if(!row)return;
    const request=queuedRequest(row.body);
+   const first=current.requests[0].intent;
+   if((request.intent?.target??'neon')!==(current.target??'neon')||request.intent?.action!=='send'||first?.action!=='send'||
+     (request.intent.access??'discuss')!==(first.access??'discuss'))throw new FishError('DEV_AGY_INVALID_RESPONSE');
    this.handled(request);
    this.save({...current,requests:[...current.requests,request],
     followUps:[...(current.followUps??[]),{request,turnId,state:'accepted'}]});
@@ -146,9 +169,9 @@ export class Jobs{
  }
  handled(request:Request){this.db.prepare('UPDATE incoming SET handled=? WHERE source=?').run(Date.now(),request.source);}
  defer(request:Request){this.db.prepare('UPDATE incoming SET handled=NULL WHERE source=?').run(request.source);}
- cancelMessages(at:number){
+ cancelMessages(at:number,target:DevelopmentTarget='neon'){
   this.db.prepare(`UPDATE incoming SET handled=? WHERE ${pendingIncoming} AND ${ordinarySend}
-    AND json_extract(body,'$.at')<=?`).run(Date.now(),at);
+    AND ${incomingTarget}=? AND json_extract(body,'$.at')<=?`).run(Date.now(),target,at);
  }
  get(id:string):Job|undefined{const row=this.db.prepare('SELECT body FROM development WHERE id=?').get(id);return row?JSON.parse(String(row.body)):undefined;}
  list(active=true):Job[]{return this.db.prepare("SELECT body FROM development "+(active?"WHERE phase IN ('code','candidate','deploy','live') ":"")+"ORDER BY created "+(active?"":"DESC LIMIT 20")).all().map(row=>JSON.parse(String(row.body)));}
@@ -156,7 +179,7 @@ export class Jobs{
   return this.db.prepare(`SELECT id, phase, created AS createdAt, substr(json_extract(body,'$.goal'),1,1000) AS goal,
     json_extract(body,'$.modified') AS updatedAt, json_extract(body,'$.round') AS rounds,
     json_extract(body,'$.mode') AS mode,
-    json_extract(body,'$.backend') AS backend, json_extract(body,'$.agyStage') AS agyStage,
+    json_extract(body,'$.target') AS target, json_extract(body,'$.backend') AS backend, json_extract(body,'$.agyStage') AS agyStage,
     json_extract(body,'$.codexActivity.step') AS codexStep, json_extract(body,'$.codexActivity.at') AS codexUpdatedAt,
     json_extract(body,'$.deployment.revision') AS deployedRevision,
     json_extract(body,'$.deployment.restartedAt') AS deployedAt,
@@ -165,14 +188,14 @@ export class Jobs{
     FROM development WHERE json_extract(body,'$.owner')=?
     ORDER BY (phase IN ('code','candidate','deploy','live')) DESC, created DESC LIMIT 20`).all(owner);
  }
- lastAgyDelivery(owner:string):AgyDelivery|undefined{
+ lastAgyDelivery(owner:string,target:DevelopmentTarget='neon'):AgyDelivery|undefined{
   const row=this.db.prepare(`SELECT body FROM development WHERE json_extract(body,'$.owner')=?
     AND phase IN ('done','blocked','cancelled')
-    AND json_extract(body,'$.backend')='agy'
+    AND json_extract(body,'$.backend')='agy' AND coalesce(json_extract(body,'$.target'),'neon')=?
     AND json_extract(body,'$.requests[0].activityChainId') IS NULL
-    AND (json_extract(body,'$.agySummary.decision')='delegate_codex'
-      OR json_extract(body,'$.agyStage') IN ('codex','codex_retry','verify','review'))
-    ORDER BY json_extract(body,'$.modified') DESC, rowid DESC LIMIT 1`).get(owner);
+    AND (json_extract(body,'$.agySummary.decision') IN ('delegate_codex','direct_codex')
+      OR (coalesce(json_extract(body,'$.target'),'neon')='neon' AND json_extract(body,'$.agyStage') IN ('codex','codex_retry','verify','review')))
+    ORDER BY json_extract(body,'$.modified') DESC, rowid DESC LIMIT 1`).get(owner,target);
   if(!row)return;
   const job=JSON.parse(String(row.body)) as Job;
   const revision=job.deployment?.revision;
@@ -219,6 +242,7 @@ export class Jobs{
   const previous=recent?.backend==='agy'?undefined:recent;
   const id=randomUUID(),now=Date.now();
   const job:Job={id,owner,grant:randomBytes(32).toString('hex'),version:1,requests,goal,criteria,backend,
+   target:backend==='agy'?request.intent?.target??'neon':undefined,
    phase:'code',created:now,modified:now,round:0,trials:[],workspaceId:previous?.workspaceId??previous?.id??id,
    thread:previous?.thread,threadPending:previous?.threadPending,priorTurn:previous?.turn??previous?.priorTurn};
   this.save(job);
@@ -250,7 +274,7 @@ export class Jobs{
    const now=Date.now();
    if(job.backend==='agy'&&job.codexText?.trim()){
     this.db.prepare('INSERT OR IGNORE INTO notices(id,text,created,narrate,spoken) VALUES (?,?,?,0,?)')
-     .run('neon:'+job.id,job.codexText,now,neonNoticePrefix+redact(job.codexText.trim())+'_');
+     .run((job.target??'neon')+':'+job.id,job.codexText,now,noticePrefixes[job.target??'neon']+redact(job.codexText.trim())+'_');
    }
    this.notify('terminal:'+job.id,report,now+1);
   });

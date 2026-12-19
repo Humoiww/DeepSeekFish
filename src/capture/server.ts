@@ -1,4 +1,5 @@
 import {toolFailure} from '../agent/tool-feedback.js';
+import {likeInput} from '../tieba/like.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer } from 'node:http';
@@ -10,7 +11,7 @@ import {BilibiliMcpTools} from './bilibili-tools.js';
 import {bilibiliImageId,bilibiliRequestId} from '../bilibili/tools.js';
 import {TiebaSessionManager} from '../tieba/session.js';
 import {TiebaBrowser} from './tieba-browser.js';
-import {TiebaOperationQueue} from '../tieba/queue.js';
+import {TiebaOperationQueue,validReplyFilter} from '../tieba/queue.js';
 import {publishInput} from '../tieba/posting.js';
 import {FishError} from '../types.js';
 import {ProviderError} from '../diagnostics.js';
@@ -75,7 +76,7 @@ async function dispatchTieba(action:string,input:any):Promise<any>{
  if(action==='account')return tieba.account();
  if(action==='verify')return tieba.verifyPublication(input.requestId);
  if(action==='history')return tieba.postingHistory(input.offset??0);
- if(action==='queue')return input.publications?operations.publicationQueue():operations.snapshot(input.offset??0,input.activeOnly??false,input.replies??false,input.selectedId);
+ if(action==='queue')return input.publications?operations.publicationQueue():operations.snapshot(input.offset??0,input.activeOnly??false,input.replies??false,input.selectedId,input.filter);
  if(action==='queue-resume'){
   if(tieba.publicationResponsePending(input.requestId))throw new FishError('TIEBA_PUBLICATION_RESPONSE_PENDING');
   return operations.resumePublications(input);
@@ -85,6 +86,7 @@ async function dispatchTieba(action:string,input:any):Promise<any>{
  if(action==='replies')return tieba.replies(input.page);
  if(action==='mentions')return tieba.mentions(input.page);
  if(action==='publish')return tieba.publish(input.input,input.requestId,input.authorizedRetryOf);
+ if(action==='like')return tieba.like(input.input,input.requestId);
  if(action==='moderator')return tieba.moderator(input.input,input.requestId);
  if(action==='status')return tieba.status();
  if(action==='start')return tieba.start();
@@ -183,14 +185,18 @@ const server=createServer(async(req,res)=>{
       const staged=stageTiebaImage('/srv/deepseekfish/app/runtime/tieba-account',meta.requestId,meta.imageId,Buffer.concat(chunks,used));
       res.end(JSON.stringify({rpcVersion:1,value:staged}));return;
     }
-    let body='';for await(const b of req){body+=b;if(Buffer.byteLength(body)>16384)throw Error('CAPTURE_INPUT_LIMIT');}
+    // Only the read-only queue RPC can include a list of WebUI dismissal overrides.
+    const bodyLimit=req.url==='/tieba/queue'?1_048_576:16384;
+    const chunks:Buffer[]=[];let length=0;
+    for await(const b of req){length+=b.length;if(length>bodyLimit)throw Error('CAPTURE_INPUT_LIMIT');chunks.push(b);}
+    const body=Buffer.concat(chunks,length).toString('utf8');
     const input=JSON.parse(body);
     if(req.url?.startsWith('/tieba/')){
       let value:unknown;
       const action=req.url.slice(7);
       if(!input||Array.isArray(input)||typeof input!=='object')throw new FishError('TIEBA_INPUT_INVALID');
-      if(!['input','read','publish','replies','mentions','verify','publication-start','publication-submit','publication-frame','publication-evidence','moderator','queue','queue-resume','queue-interval','queue-cancel','history'].includes(action)&&Object.keys(input).length)throw new FishError('TIEBA_INPUT_INVALID');
-      const allowed:Record<string,string[]>={'publication-start':['requestId'],'publication-submit':['requestId'],queue:['offset','activeOnly','replies','selectedId','publications'],'queue-resume':['requestId','detectedAt'],'queue-interval':['intervalMs','maxIntervalMs'],'queue-cancel':['operationId'],history:['offset'],verify:['requestId'],replies:['page'],mentions:['page'],publish:['input','requestId','authorizedRetryOf'],moderator:['input','requestId'],read:['url'], 'publication-frame':['requestId'],'publication-evidence':['requestId','id']};
+      if(!['input','read','publish','like','replies','mentions','verify','publication-start','publication-submit','publication-frame','publication-evidence','moderator','queue','queue-resume','queue-interval','queue-cancel','history'].includes(action)&&Object.keys(input).length)throw new FishError('TIEBA_INPUT_INVALID');
+      const allowed:Record<string,string[]>={'publication-start':['requestId'],'publication-submit':['requestId'],queue:['offset','activeOnly','replies','selectedId','publications','filter'],'queue-resume':['requestId','detectedAt'],'queue-interval':['intervalMs','maxIntervalMs'],'queue-cancel':['operationId'],history:['offset'],verify:['requestId'],replies:['page'],mentions:['page'],publish:['input','requestId','authorizedRetryOf'],like:['input','requestId'],moderator:['input','requestId'],read:['url'], 'publication-frame':['requestId'],'publication-evidence':['requestId','id']};
       if(allowed[action]&&Object.keys(input).some(k=>!allowed[action].includes(k)))throw new FishError('TIEBA_INPUT_INVALID');
       if(['input','publication-start','publication-submit'].includes(action)&&input.requestId!==undefined&&(typeof input.requestId!=='string'||!input.requestId||input.requestId.length>240))throw new FishError('TIEBA_REQUEST_ID_INVALID');
       if(action==='input'&&input.scene!==undefined&&(typeof input.scene!=='string'||!input.scene||input.scene.length>64))throw new FishError('TIEBA_INPUT_INVALID');
@@ -198,10 +204,13 @@ const server=createServer(async(req,res)=>{
       if(action==='queue'&&input.activeOnly!==undefined&&typeof input.activeOnly!=='boolean')throw new FishError('TIEBA_INPUT_INVALID');
       if(action==='queue'&&input.replies!==undefined&&typeof input.replies!=='boolean')throw new FishError('TIEBA_INPUT_INVALID');
       if(action==='queue'&&input.publications!==undefined&&typeof input.publications!=='boolean')throw new FishError('TIEBA_INPUT_INVALID');
+      if(action==='queue'&&input.filter!==undefined&&(!input.replies||input.publications||!validReplyFilter(input.filter)))throw new FishError('TIEBA_INPUT_INVALID');
       if(action==='queue'&&input.selectedId!==undefined&&(typeof input.selectedId!=='string'||!input.selectedId||input.selectedId.length>240))throw new FishError('TIEBA_INPUT_INVALID');
       if(action==='queue-resume'&&(typeof input.requestId!=='string'||!input.requestId||input.requestId.length>240||!Number.isSafeInteger(input.detectedAt)||input.detectedAt<0))throw new FishError('TIEBA_INPUT_INVALID');
       if(action==='queue-cancel'&&(typeof input.operationId!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(input.operationId)))throw new FishError('TIEBA_INPUT_INVALID');
       if(action==='publish'){input.input=publishInput(input.input);if(typeof input.requestId!=='string'||!input.requestId||input.requestId.length>240)throw new FishError('TIEBA_REQUEST_ID_INVALID');}
+      const like=action==='like'?likeInput(input.input):undefined;
+      if(like&&(typeof input.requestId!=='string'||!input.requestId||input.requestId.length>240||/[\r\n\0]/.test(input.requestId)))throw new FishError('TIEBA_REQUEST_ID_INVALID');
       if(action==='verify'&&(typeof input.requestId!=='string'||!input.requestId||input.requestId.length>240))throw new FishError('TIEBA_REQUEST_ID_INVALID');
       const pending=action==='verify'?(operations.pendingPublication(input.requestId)??operations.publicationFallback(input.requestId)):undefined;
       if(['status','history','queue','queue-resume','queue-interval','queue-cancel','publication-evidence'].includes(action))value=await dispatchTieba(action,input);
@@ -222,6 +231,7 @@ const server=createServer(async(req,res)=>{
         if(action==='input'&&s.interaction==='publication'&&['prepared','challenge'].includes(s.publicationWork?.stage??'')&&(input.kind==='click'||input.kind==='key'&&input.key==='Enter'))metadata.publicationInput=true;
         if(action==='read'){try{const u=new URL(input.url);metadata.target=u.origin+u.pathname;}catch{}}
         if(action==='moderator')metadata.forumId=input.input?.forumId;
+        if(like){metadata.url=like.targetUrl;metadata.scope=like.scope;}
         if(streaming){heartbeat=setInterval(()=>{if(!res.destroyed)res.write(' ');},5000);heartbeat.unref();res.on('close',()=>clearInterval(heartbeat));}
         value=await operations.enqueue(action,metadata,signal=>tieba.withOperationSignal(signal,async()=>{
          const current=tieba.status(),active=current.interaction==='application'?current.moderatorWork:current.publicationWork;
@@ -232,7 +242,9 @@ const server=createServer(async(req,res)=>{
           throw new ProviderError('TIEBA_PUBLICATION_WINDOW_CHANGED',{stage:'input_validation',requestSent:false});
          }
          return dispatchTieba(action,input);
-        }),{...(action==='publish'?{payload:input,key:'publish:'+input.requestId,returnImmediatelyIfQueued:true}:['frame','publication-frame'].includes(action)?{key:action+':'+(pinned??'login')}:{})});
+        }),action==='publish'?{payload:input,key:'publish:'+input.requestId,returnImmediatelyIfQueued:true}:
+         like?{key:JSON.stringify(['like',input.requestId,like.scope,like.threadId,like.postId])}:
+         ['frame','publication-frame'].includes(action)?{key:action+':'+(pinned??'login')}:{});
        }
       }
       clearInterval(heartbeat);if(!res.destroyed)res.end(JSON.stringify(streaming?{rpcVersion:1,value}:value));return;

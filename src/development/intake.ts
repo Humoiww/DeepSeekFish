@@ -10,8 +10,16 @@ import {groupTrigger} from '../social/group-trigger.js';
 
 const inboxPath='runtime/data/development-inbox';
 const taskId=/^[a-f0-9-]{36}$/i;
-export type DevelopmentIntent={action:'send';goal:string;criteria:string[];brief:string}
- |{action:'cancel';taskId?:string};
+export type DevelopmentTarget='astra'|'neon';
+export type AstraAccess='discuss'|'implement'|'windows';
+export type DevelopmentIntent=({action:'send';goal:string;criteria:string[];brief:string;access?:AstraAccess}
+ |{action:'cancel';taskId?:string})&{target?:DevelopmentTarget};
+
+// Resolve the addressee from the owner's original message, never from the bot's paraphrase.
+export function namedDeveloper(text:string):DevelopmentTarget|undefined{
+ const name=/(?<![a-z0-9_])(?:astra|neon)(?![a-z0-9_])/i.exec(text)?.[0];
+ return !name?undefined:name.toLowerCase()==='neon'?'neon':'astra';
+}
 
 type GroupPolicy=Pick<Config,'groups'|'names'>;
 
@@ -23,7 +31,7 @@ export function developmentSource(message:Message,owner:string,policy?:GroupPoli
  if(text.startsWith('/fish '))return;
  const taskRef=/(?:开发任务|任务)[ \t]*([a-f0-9-]{36})(?![a-f0-9-])/i.exec(text)?.[1]?.toLowerCase();
  const source=createHash('sha256').update(JSON.stringify(isPrivate?[direct.self,message.user,message.id]:[direct.self,message.user,message.group,message.id])).digest('hex');
- return {source,text:direct.text,taskRef};
+ return {source,text:direct.text,taskRef,privateOwner:isPrivate};
 }
 
 export function developmentMessages(root:string,batch:Message[],policy?:GroupPolicy){
@@ -42,11 +50,13 @@ export function boundDevelopmentOwner(root:string){
 }
 
 export const developmentTool:ModelTool={type:'function',function:{
- name:'request_development',description:'找 Neon小猫提开发需求、改代码、修 Bug、加功能、查源码、确认方案或追问和提醒，只用此工具。多条改动点也合在同一次调用里，不能建活动任务链。同一主人的后续追问或提醒再次调用，后台会接上 Neon 的主会话。reply 是你本轮给主人的回复。',
+ name:'request_development',description:'给主人联系 astra龙姐 或 Neon小猫，打招呼、问在不在、讨论方案、开发、追问和停止任务都用这个工具。后台附上主人原话，接续各自的长期对话。一次只找一位。',
  parameters:{type:'object',properties:{
   messageNumber:{type:'integer',minimum:1,description:'developmentMessages 中本轮主人原话的编号；仅有一条时可省略。'},
+  target:{type:'string',enum:['astra','neon'],description:'astra 是 astra龙姐，neon 是 Neon小猫。按主人点名选择。'},
+  access:{type:'string',enum:['discuss','implement','windows'],description:'astra 默认 discuss 只读，问候、问能力、只要计划都选它。明确改主仓库代码用 implement。主人私聊授权使用 Windows 软件、操作工作区或实际制作文件、看渲染图、用 Blender 建模、同步肥鱼设定图或接续之前的 Windows 作业用 windows，包括能做就做。不同权限分轮执行。'},
   action:{type:'string',enum:['send','cancel'],description:'默认发消息。主人要停止当前工作时用 cancel。'},
-  brief:{type:'string',description:'你想对 Neon小猫说的话，用你平时的语气。'},
+  brief:{type:'string',description:'你想对这位搭档说的话，用你平时的语气。'},
   reply:{type:'string',description:'你给主人的简短自然回复。'}
  },required:['reply'],additionalProperties:false}
 }};
@@ -60,24 +70,28 @@ export const chainDiscussionTool:ModelTool={type:'function',function:{
 }};
 
 export const developmentStatusTool:ModelTool={type:'function',function:{
- name:'development_status',description:'查看任务进度和后台实际的上线回执。带 taskId 也能读 Neon小猫给你的使用说明。是否上线以部署回执为准。',
+ name:'development_status',description:'查看任务进度和后台实际的上线回执。带 taskId 也能读对应搭档给你的使用说明。是否上线以部署回执为准。',
  parameters:{type:'object',properties:{taskId:{type:'string',description:'要查看完整交付说明的开发任务 ID。省略则列出最近任务。'}},additionalProperties:false}
 }};
 
-export function developmentIntent(value:unknown):DevelopmentIntent{
+export function developmentIntent(value:unknown,original?:string):DevelopmentIntent{
  const args=value as Record<string,unknown>|null;
  if(!args||args.action!==undefined&&
   (typeof args.action!=='string'||!['send','cancel','start','ask','continue','follow_up','amend'].includes(args.action))){
   throw new FishError('DEV_ACTION_INVALID');
  }
  const id=typeof args.taskId==='string'&&taskId.test(args.taskId)?args.taskId.toLowerCase():undefined;
- if(args.action==='cancel')return {action:'cancel',taskId:id};
+ if(args.target!==undefined&&args.target!=='astra'&&args.target!=='neon'||
+   args.access!==undefined&&args.access!=='implement'&&args.access!=='discuss'&&args.access!=='windows')throw new FishError('DEV_ACTION_INVALID');
+ const target=namedDeveloper(original??'')??args.target;
+ if(args.access==='windows'&&target!=='astra')throw new FishError('DEV_ACTION_INVALID');
+ if(args.action==='cancel')return {action:'cancel',taskId:id,target};
  if(typeof args.brief!=='string'||!args.brief.trim())throw new ProviderError('DEV_BRIEF_REQUIRED',{
-  field:'brief',reason:'请填写非空 brief 说明要交给 Neon小猫 的需求或追问。',
+  field:'brief',reason:'请填写非空 brief 说明要交给开发搭档的需求或追问。',
  });
  const brief=args.brief.trim(),goal=typeof args.goal==='string'&&args.goal.trim()?args.goal.trim():brief;
  const criteria=Array.isArray(args.criteria)?args.criteria.filter((item):item is string=>typeof item==='string'&&!!item.trim()).map(item=>item.trim()):[];
- return {action:'send',goal,criteria,brief};
+ return {action:'send',goal,criteria,brief,target,access:target==='astra'?args.access??'discuss':undefined};
 }
 
 export function developmentStatus(root:string,owner:string,id?:unknown){

@@ -45,7 +45,7 @@ const opts=(args:unknown,names:string[])=>{
  if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(key=>!names.includes(key)))throw new FishError('INVALID_TOOL_ARGS');
  return args as Record<string,unknown>;
 };
-export const activityChainStartTool=tool('activity_chain_start','只安排你自己连续执行的前台平台动作，例如查贴吧、回帖、画图、发 QQ 空间。开发、修 Bug、加功能、确认方案和追问或提醒 Neon小猫都用 request_development，即使列了多个改动点。',{
+export const activityChainStartTool=tool('activity_chain_start','只安排你自己连续执行的前台平台动作，例如查贴吧、回帖、画图、发 QQ 空间。开发、修 Bug、加功能、确认方案和追问或提醒 astra龙姐、Neon小猫都用 request_development，即使列了多个改动点。',{
  messageNumber:{type:'integer',minimum:1,description:'developmentMessages 中本轮主人原话的编号；仅有一条时可省略。'},
  discussion:{type:'string',maxLength:4000,description:'可选。供前台行动确实依赖的前置讨论使用。单独的开发需求或追问用 request_development。'},
  steps:{type:'array',minItems:1,maxItems:roundLimit,items:{type:'string',maxLength:4000},description:'你规划的有序步骤。写清每步目标，在查帖或回帖步骤保留链接、楼层等条件。总长不超过 4000 字符。'},

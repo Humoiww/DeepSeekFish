@@ -5,6 +5,7 @@ import {FishError} from '../types.js';
 import {functionPolicies,object,readText,workspacePage,type FunctionName,type JsonObject,type Page} from './protocol.js';
 import {videoFunctions} from './video-protocol.js';
 import {singFunctions} from './sing-protocol.js';
+import {videoStudioFunctions} from './video-studio-protocol.js';
 
 type Row={
  id:string;owner:string;request_key:string;function_name:FunctionName;args_json:string;result_json:string|null;
@@ -60,6 +61,11 @@ export class WorkspaceQueue{
   const pageJson=page===undefined?null:JSON.stringify(workspacePage(page));
   this.db.exec('BEGIN IMMEDIATE');
   try{
+   if(name==='dev.blob'&&owner.startsWith('gallery:')&&args.op==='stat'){
+    // Completed gallery transfers are temporary retry receipts, not a second archive.
+    this.db.prepare("DELETE FROM windows_jobs WHERE owner=? AND function_name='dev.blob' AND finished_at<?")
+     .run(owner,this.now()-10*60_000);
+   }
    if((name==='dev.logs'||name==='dev.cancel')&&
      !this.db.prepare('SELECT 1 FROM windows_jobs WHERE id=? AND owner=?').get(String(args.targetJobId),owner)){
     throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
@@ -86,6 +92,16 @@ export class WorkspaceQueue{
     INSERT INTO windows_jobs(id,owner,request_key,function_name,args_json,page_json,idempotent_retryable,created_at)
     VALUES(?,?,?,?,?,?,?,?)
    `).run(id,owner,requestKey,name,argsJson,pageJson,Number(policy.retryable(args)),this.now());
+   // A cancellation submitted before claim must win the race with the worker.
+   // Once leased, only the worker can confirm termination of the process tree.
+   if(name==='dev.cancel'&&!prior){
+    const now=this.now();
+    const cancelled=this.db.prepare(`UPDATE windows_jobs SET result_json=?,finished_at=?
+     WHERE id=? AND owner=? AND function_name IN ('dev.exec','dev.gpu_run') AND lease_token IS NULL AND result_json IS NULL`)
+     .run(JSON.stringify({ok:false,cancelled:true,error:{code:'CANCELLED',message:'Cancelled before claim'}}),now,String(args.targetJobId),owner);
+    if(cancelled.changes)this.db.prepare('UPDATE windows_jobs SET result_json=?,finished_at=? WHERE id=?')
+     .run(JSON.stringify({ok:true,cancelled:true}),now,id);
+   }
    this.db.exec('COMMIT');
    return id;
   }catch(error){
@@ -170,6 +186,12 @@ export class WorkspaceQueue{
    createdAt:createdAt(row),leaseExpiresAt:new Date(row.lease_expires_at!).toISOString()}));
  }
 
+ devJobId(owner:string,requestId:string){
+  const row=this.db.prepare('SELECT id FROM windows_jobs WHERE owner=? AND request_key=?').get(owner,requestId);
+  if(!row)throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
+  return String(row.id);
+ }
+
  devReceipt(owner:string,id:string,workerOnline:boolean|((name:FunctionName)=>boolean)){
   const row=this.row(id);
   if(!row||row.owner!==owner)throw new FishError('WINDOWS_WORKSPACE_JOB_NOT_FOUND');
@@ -196,6 +218,10 @@ export class WorkspaceQueue{
 
  singReceipt(owner:string,id:string,workerOnline:boolean){
   return this.functionReceipt(owner,id,workerOnline,singFunctions);
+ }
+ studioReceipt(owner:string,id:string,workerOnline:boolean){
+  const receipt=this.functionReceipt(owner,id,workerOnline,videoStudioFunctions);
+  return {...receipt,pending:receipt.status!=='succeeded'};
  }
 
  private functionReceipt(owner:string,id:string,workerOnline:boolean,functions:readonly FunctionName[]){

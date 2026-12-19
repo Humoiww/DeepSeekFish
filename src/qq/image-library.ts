@@ -12,13 +12,17 @@ import {MAX_IMAGE_BYTES,MAX_IMAGE_REFERENCES,MAX_VISION_ORIGINAL_BYTES} from '..
 import {needsImageReference} from '../image/request-text.js';
 import type {ImagePlan} from '../web/images.js';
 import {ProviderError} from '../diagnostics.js';
+import {searchImages,workInfo,visionLookup,type SearchImage} from './works.js';
 import {assetShortRef,generatedShortRef,imageRefHint,imageRefSuggestions,mediaShortRef,resolveImageRef} from './image-ref.js';
 
-export type ImageSource='all'|'character'|'avatar'|'qzone'|'generated'|'received'|'collected'|'web';
-export interface LibraryImage {id:string;ref?:string;source:Exclude<ImageSource,'all'>;label:string;owner?:string;postId?:string;position?:number;observedAt?:number;messageId?:string;sourceImageId?:string;sourceUrl?:string;path:string;format?:string;animated?:boolean;frames?:number}
+export type ImageSource='all'|'character'|'avatar'|'qzone'|'generated'|'received'|'collected'|'web'|'workspace';
+export interface LibraryImage extends SearchImage {id:string;ref?:string;source:Exclude<ImageSource,'all'>;label:string;owner?:string;postId?:string;position?:number;observedAt?:number;messageId?:string;sourceImageId?:string;sourceUrl?:string;path:string;format?:string;animated?:boolean;frames?:number}
+function available(image:LibraryImage){
+  try{const st=fs.lstatSync(image.path);return st.isFile()&&st.nlink===1&&st.size>=12&&st.size<=MAX_IMAGE_BYTES;}catch{return false;}
+}
 export class QQImageLibrary{
   constructor(private root:string,private broker:Store){}
-  entries(conversation:string,user:string):LibraryImage[]{
+  entries(conversation:string,user:string,search=false):LibraryImage[]{
     const images:LibraryImage[]=[];
     try{images.push({id:'character',ref:'character',source:'character',label:'鲸酱当前角色设定图',path:resolveCharacterReference(this.root)});}catch{}
     let assetIndex=0;
@@ -35,12 +39,24 @@ export class QQImageLibrary{
       const file=safePath(this.root,'runtime/data/fish.sqlite');if(fs.existsSync(file))db=new DatabaseSync(file,{readOnly:true});
       db?.exec('PRAGMA busy_timeout=2000');
       if(db?.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='qq_media'").get()){
-        const received=db.prepare("SELECT rowid,id,path,description,observed,meme,meta FROM qq_media WHERE conversation=? AND (observed>=? OR meme=1 OR json_extract(meta,'$.web.url') IS NOT NULL) ORDER BY observed DESC LIMIT 500")
-          .all(conversation,dayStart()-86400000) as {rowid:number;id:string;path:string;description:string;observed:number;meme:number;meta:string}[];
+        const vision=search?visionLookup(this.root,db):undefined;
+        // High chat volume must not evict the work catalog or make an existing ref unresolvable.
+        const received=db.prepare(`WITH scoped AS (
+          SELECT rowid,id,path,description,tags,observed,meme,meta,json_extract(meta,'$.workspace.label') AS work
+          FROM qq_media WHERE conversation=?
+        ), chat AS (
+          SELECT * FROM scoped WHERE work IS NULL AND (observed>=? OR meme=1 OR json_extract(meta,'$.web.url') IS NOT NULL)
+          ORDER BY observed DESC,rowid DESC LIMIT 500
+        )
+        SELECT * FROM scoped WHERE work IS NOT NULL UNION ALL SELECT * FROM chat ORDER BY observed DESC,rowid DESC`)
+          .all(conversation,dayStart()-86400000) as {rowid:number;id:string;path:string;description:string;tags:string;observed:number;meme:number;meta:string}[];
         for(const row of received){
           if(!/^media-[a-f0-9]{32}$/.test(row.id)||!['png','jpeg','gif','webp'].some(ext=>row.path==='runtime/memory/media/'+row.id+'/original.'+ext))continue;
-          const {sourceImageId,web}=JSON.parse(row.meta);
-          images.push({id:row.id,ref:mediaShortRef(row.rowid),source:row.meme&&sourceImageId?'collected':web?'web':'received',sourceImageId,sourceUrl:web?.url,label:(web?'网页下载图片：':sourceImageId?'图库收藏表情：':row.meme?'聊天表情包：':'聊天图片：')+(row.description||web?.url||''),observedAt:row.observed,path:safePath(this.root,row.path)});
+          const {sourceImageId,web,workspace,sha256,mime}=JSON.parse(row.meta);
+          if(workspace&&conversation!=='private:'+user)continue;
+          const info={tags:JSON.parse(row.tags) as string[],meme:!!row.meme,format:mime?.split('/')[1],
+            work:workspace?workInfo(workspace):undefined,vision:vision?.(workspace?.sha256??sha256)};
+          images.push({...info,id:row.id,ref:mediaShortRef(row.rowid),source:workspace?'workspace':row.meme&&sourceImageId?'collected':web?'web':'received',sourceImageId,sourceUrl:web?.url,label:(workspace?'Windows 工作区：':web?'网页下载图片：':sourceImageId?'图库收藏表情：':row.meme?'聊天表情包：':'聊天图片：')+(row.description||workspace?.label||web?.url||''),observedAt:row.observed,path:safePath(this.root,row.path)});
         }
       }
       for(const [table,kind] of [['qzone_observations','qzone'],['person_observations','avatar']] as const){
@@ -61,20 +77,26 @@ export class QQImageLibrary{
         }
       }
     }finally{db?.close();}
+    if(!this.broker.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qq_image_requests'").get())return images.filter(available);
     const rows=this.broker.db.prepare("SELECT rowid,image_id,message_id FROM qq_image_requests WHERE conversation=? AND state='completed' ORDER BY rowid DESC LIMIT 40").all(conversation) as {rowid:number;image_id:string;message_id:string}[];
     for(const [i,row] of rows.entries()){
       let file:string;try{file=generatedImage(this.root,row.image_id,MAX_IMAGE_BYTES);}catch{continue;}
       let observedAt:number|undefined;try{observedAt=fs.statSync(file).mtimeMs;}catch{}
       images.push({id:'generated-'+row.image_id,ref:generatedShortRef(row.rowid),source:'generated',label:i===0?'当前聊天最新生成的图片':'当前聊天倒数第'+(i+1)+'张生成图',position:i+1,observedAt,messageId:row.message_id,path:file,...generatedInfo(file)});
     }
-    return images.filter(image=>{try{const st=fs.lstatSync(image.path);return st.isFile()&&st.nlink===1&&st.size>=12&&st.size<=MAX_IMAGE_BYTES;}catch{return false;}});
+    return images.filter(available);
   }
-  list(conversation:string,user:string,source:ImageSource='all',offset=0){
-    if(!['all','character','avatar','qzone','generated','received','collected','web'].includes(source)||!Number.isInteger(offset)||offset<0||offset>1000)throw new FishError('IMAGE_CATALOG_QUERY_INVALID');
-    const all=this.entries(conversation,user).filter(i=>source==='all'||i.source===source),page=all.slice(offset,offset+12);
-    return {canAttachOriginals:true,images:page.map(({path,...image})=>image),total:all.length,nextOffset:offset+12<all.length?offset+12:null};
+  list(conversation:string,user:string,source:ImageSource='all',offset=0,query?:string){
+    if(!['all','character','avatar','qzone','generated','received','collected','web','workspace'].includes(source)||!Number.isInteger(offset)||offset<0||offset>1000)throw new FishError('IMAGE_CATALOG_QUERY_INVALID');
+    const entries=this.entries(conversation,user,query!==undefined).filter(i=>source==='all'||i.source===source);
+    const all=query===undefined?entries:searchImages(entries,query).map(({image,matched,fallback,missing})=>({...image,matched,...(fallback?{fallback,missing}:{})}));
+    const page=all.slice(offset,offset+12);
+    return {canAttachOriginals:true,images:page.map(({path,vision,...image})=>image),total:all.length,nextOffset:offset+12<all.length?offset+12:null};
   }
-  missingReferences(conversation:string,user:string,ids:unknown,request:string,plan:Partial<ImagePlan>,context?:string){
+  missingReferences(conversation:string,user:string,ids:unknown,request:string,plan:Partial<ImagePlan>,context?:string,withoutReference?:boolean){
+    if(withoutReference!==undefined&&(typeof withoutReference!=='boolean'||withoutReference&&(!Array.isArray(ids)||ids.length)))
+      throw new FishError('IMAGE_REFERENCE_IDS_INVALID');
+    if(withoutReference)return;
     if(!Array.isArray(ids)||ids.length||!needsImageReference(request,plan,context))return;
     let didYouMean:ReturnType<typeof imageRefSuggestions>=[];
     try{
@@ -87,7 +109,7 @@ export class QQImageLibrary{
     return {
       ok:false as const,isError:true as const,error:'IMAGE_REFERENCE_REQUIRED',field:'referenceIds',
       reason:'你的描述提到了参考已有图片或上一张图，但 referenceIds 为空。',
-      hint:'请用下方图库短号或 list_images 查到的 ID 补填 referenceIds，再在本轮调用 generate_image。',
+      hint:'改图请补填图库 ID。确认不参考已有图时，用 referenceIds=[] 和 withoutReference=true 重新调用。',
       didYouMean
     };
   }

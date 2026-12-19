@@ -6,6 +6,7 @@ import {redact} from '../storage/db.js';
 import {FishError,type ModelTool} from '../types.js';
 import {hasToolMarkup} from '../agent/tool-protocol.js';
 import {PromptNumberGuard} from '../agent/prompt-numbers.js';
+import {hasNurseryToken} from '../nursery/client.js';
 
 export const corpusKinds=['meme','phrase','habit'] as const;
 export const corpusStatuses=['pending','trial','active','paused','retired'] as const;
@@ -14,6 +15,7 @@ export const corpusDefaults:CorpusSettings={enabled:true,reviewMode:'auto',autoE
 export type CorpusContext={platform:'qq'|'tieba'|'web';conversation:string;contextId:string;accounts?:readonly (string|undefined)[]};
 type CardInput={kind:string;label:string;meaning:string;cues?:string;applies_to?:string;avoid_in?:string;example_good?:string;example_bad?:string;scope?:string;source_note?:string};
 export type CorpusLike={source_key:string;platform:'qq'|'tieba'|'web';conversation:string;topic:string;reply_text:string};
+type FeedbackQuote={quotedMessageId?:string;quotedReplyText?:string;quotedTopic?:string};
 const fields={kind:20,label:80,meaning:500,cues:240,applies_to:240,avoid_in:240,example_good:400,example_bad:400,scope:240,source_note:240};
 const cardText=(card:Record<string,any>)=>Object.keys(fields).filter(key=>key!=='scope').map(key=>String(card[key]??'')).join('\n');
 const invalid=()=>{throw new FishError('CORPUS_INPUT_INVALID');};
@@ -45,6 +47,44 @@ const stop=new Set(['这个','那个','什么','怎么','为什么','一个','�
 export function corpusWords(query:string){return [...new Set([...segmenter.segment(query.normalize('NFKC').toLowerCase())].filter(s=>s.isWordLike).map(s=>s.segment).filter(s=>s.length>=2&&!stop.has(s)&&!/^\d+$/.test(s)))].slice(0,100);}
 const normalizeExpression=(value:string)=>value.normalize('NFKC').replace(/[\p{P}\p{Z}\s]/gu,'').toLowerCase();
 const labelCore=(label:string)=>label.normalize('NFKC').split(/[（(\[【\/／:：=＝]/u,1)[0].trim();
+const cardFamilyKey=(label:string)=>normalizeExpression(labelCore(label).split(/[|｜—-]/u,1)[0]);
+function cardFamilies(label:string){
+ // A slash or bar can join aliases. Keep both so “鱼腥味/鱼八股”
+ // cools down alongside either spelling on its own.
+ return label.normalize('NFKC').split(/[（(\[【:：=＝]/u,1)[0].split(/[/|]/u)
+  .map(cardFamilyKey).filter(key=>key.length>=2);
+}
+function duplicateKeys(label:string){
+ const core=normalizeExpression(labelCore(label));
+ return [normalizeExpression(label),...(core.length>=2?[core]:[])].filter(Boolean);
+}
+const fillerLabels=new Set(['直说吧','万一呢','你猜','算了','行吧','好吧','没事','确实','真的','说白了','其实','是吗','这样啊','好的','就是说','怎么说','那咋了']);
+export const isCorpusFiller=(label:string)=>fillerLabels.has(normalizeExpression(labelCore(label)));
+const tuningKey='corpus:tuning:2026-12-11-p0p1',tuningHistoryKey='corpus:tuning-history';
+const reportedBaseline={cards:249,exposures:1462,uses:58,conversionPercent:4.0,top10UseSharePercent:75.9,
+ fishEssayFamilyUseSharePercent:37.9,duplicates:18,adviceCards:44,feedback:0,likedReplies:0,tiebaStaleReferencePercent:99.2};
+const usefulFirst="(status='active') DESC,use_count DESC,positive_count DESC,updated_at DESC,id ASC";
+const contextKey=(ctx:CorpusContext)=>ctx.platform+':'+ctx.conversation;
+type Exposure={ids:Set<string>;families:Set<string>;remaining:number};
+const exhaustedTrial=(card:Record<string,any>,exposures=Number(card.exposure_count))=>
+ card.status==='trial'&&exposures>=30&&Number(card.use_count)===0&&Number(card.positive_count)===0;
+const feedbackNegative=/(?:用得|接得|说得).{0,4}(?:不好|不对|不合适|不自然|很尬)|(?:别再|不要再|不用再).{0,10}(?:梗|说|用|玩)|(?:不喜欢|不好笑|不好用|不合适|用错了|别硬塞|烂梗|尬住|尬死|很尴尬|太尴尬|别玩这个|少用这个)/gu;
+function feedbackPolarity(value:string,quoted:boolean){
+ const before=(index:number,n:number)=>value.slice(Math.max(0,index-n),index).split(/[，,。；;！？!?\n]/u).at(-1)??'';
+ if([...value.matchAll(feedbackNegative)].some(match=>!/(?:不是|并非|并不|没有).{0,4}$/u.test(before(match.index,6))))return 'negative';
+ const positives=[...value.matchAll(/(?:这个梗|这梗).{0,12}?(好笑|好用|贴切|喜欢)|(?:用得|接得|说得).{0,8}?(不错|自然|好|妙|贴切)|(笑死|哈哈哈|太会接梗|学以致用)/gu)];
+ if(quoted)positives.push(...value.matchAll(/(好笑|笑喷|太逗|笑出声)/gu));
+ return positives.some(match=>{
+  const word=match[1]??match[2]??match[3];
+  return !/[不没别未]/u.test(before(match.index+match[0].length-word.length,5));
+ })?'positive':undefined;
+}
+function fatigue(card:Record<string,any>){
+ const uses=Number(card.use_count),exposures=Number(card.exposure_count);
+ if(uses===0&&exposures>=5)return Math.min(4,2+Math.log2(exposures/5));
+ if(uses>=1&&exposures>=12&&uses/exposures<0.08)return Math.min(4,2+Math.log2(exposures/(uses/0.08)));
+ return 0;
+}
 function relevance(card:Record<string,any>,words:readonly string[],query:string,numericLabel?:string){
  const matches=(value:unknown)=>{const tokens=new Set(corpusWords(String(value??'')));return words.filter(word=>tokens.has(word)).length;};
  const label=String(card.label),core=labelCore(label),normalized=normalizeExpression(query);
@@ -71,12 +111,62 @@ export class Corpus{
    CREATE TABLE IF NOT EXISTS corpus_observations(seq INTEGER PRIMARY KEY AUTOINCREMENT,source_kind TEXT NOT NULL,scope TEXT NOT NULL,title TEXT NOT NULL,text TEXT NOT NULL,observed INTEGER NOT NULL,fingerprint TEXT NOT NULL UNIQUE);
    CREATE TABLE IF NOT EXISTS corpus_context_blocks(card_id TEXT NOT NULL,context_key TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(card_id,context_key));
    CREATE TABLE IF NOT EXISTS corpus_deliveries(card_id TEXT NOT NULL,context_key TEXT NOT NULL,context_id TEXT NOT NULL,message_id TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(card_id,context_key,context_id));
+   CREATE INDEX IF NOT EXISTS corpus_delivery_message ON corpus_deliveries(context_key,message_id,at);
+   CREATE INDEX IF NOT EXISTS corpus_delivery_time ON corpus_deliveries(context_key,at);
    CREATE TABLE IF NOT EXISTS corpus_feedback(context_key TEXT NOT NULL,message_id TEXT NOT NULL,card_id TEXT NOT NULL,polarity TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(context_key,message_id));
    CREATE TABLE IF NOT EXISTS corpus_extract_daily(day TEXT PRIMARY KEY,batches INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE IF NOT EXISTS corpus_extract_requests(id TEXT PRIMARY KEY,created INTEGER NOT NULL,state TEXT NOT NULL,source TEXT NOT NULL,started INTEGER,finished INTEGER,result TEXT,error TEXT,lock TEXT,lease INTEGER NOT NULL DEFAULT 0);
    CREATE UNIQUE INDEX IF NOT EXISTS corpus_extract_one_request ON corpus_extract_requests((1)) WHERE state IN ('queued','running');`);
-  const migrate=()=>{const columns=store.db.prepare('PRAGMA table_info(corpus_cards)').all();for(const name of ['positive_count','negative_count','exposure_count'])if(!columns.some(c=>c.name===name))store.db.exec('ALTER TABLE corpus_cards ADD COLUMN '+name+' INTEGER NOT NULL DEFAULT 0');};
+  const migrate=()=>{const columns=store.db.prepare('PRAGMA table_info(corpus_cards)').all();for(const name of ['positive_count','negative_count','exposure_count'])if(!columns.some(c=>c.name===name))store.db.exec('ALTER TABLE corpus_cards ADD COLUMN '+name+' INTEGER NOT NULL DEFAULT 0');
+   this.migrateTuning();
+  };
   if(store.db.isTransaction)migrate();else store.transaction(migrate);
+ }
+ private tuningHistory():unknown[]{return JSON.parse(this.store.getMeta(tuningHistoryKey)??'[]');}
+ private tuningSnapshot(){
+  const {db}=this.store,states=Object.fromEntries(corpusStatuses.map(status=>[status,0]));
+  const totals=db.prepare('SELECT count(*) AS cards,coalesce(sum(exposure_count),0) AS exposures,coalesce(sum(use_count),0) AS uses FROM corpus_cards').get()!;
+  for(const row of db.prepare('SELECT status,count(*) AS n FROM corpus_cards GROUP BY status').all())states[String(row.status)]=Number(row.n);
+  const feedback=Number(db.prepare('SELECT count(*) AS n FROM corpus_feedback').get()!.n);
+  const likedReplies=Number(db.prepare('SELECT count(*) AS n FROM corpus_liked_replies').get()!.n);
+  return {at:this.now(),...totals,states,feedback,likedReplies};
+ }
+ private migrateTuning(){
+  const {store}=this;
+  if(store.getMeta(tuningKey)||!store.db.prepare('SELECT 1 FROM corpus_cards LIMIT 1').get())return;
+  const before=this.tuningSnapshot(),at=this.now();
+  const rows=store.db.prepare("SELECT * FROM corpus_cards WHERE status!='retired' ORDER BY "+usefulFirst).all();
+  const parents=rows.map((_,i)=>i),byKey=new Map<string,number>();
+  const root=(index:number)=>{
+   while(index!==parents[index]){parents[index]=parents[parents[index]];index=parents[index];}
+   return index;
+  };
+  for(const [i,row] of rows.entries())for(const label of duplicateKeys(String(row.label))){
+   const key=row.scope+'\0'+label,previous=byKey.get(key);
+   if(previous!==undefined){const a=root(i),b=root(previous);parents[Math.max(a,b)]=Math.min(a,b);}
+   else byKey.set(key,i);
+  }
+  const affected=[];
+  for(const [i,row] of rows.entries()){
+   if(row.status==='paused')continue;
+   const winner=rows[root(i)];
+   const reason=winner!==row?'duplicate':exhaustedTrial(row)?'zero_conversion':
+    row.status==='trial'&&Number(row.use_count)<=1&&isCorpusFiller(String(row.label))?'low_value_filler':undefined;
+   if(!reason)continue;
+   this.changeStatus(row,'paused',at,reason,true);
+   affected.push({id:row.id,statusBefore:row.status,statusAfter:'paused',reason,previousUpdatedAt:row.updated_at,
+    ...(reason==='duplicate'?{keptId:winner.id}:{})});
+  }
+  const changes=['tieba-topic-refresh','card-and-family-cooldowns','conversion-fatigue','save-deduplication','extract-admission',
+   'quoted-feedback','exposed-card-attribution','trial-auto-pause','owner-quoted-likes','tieba-reply-feedback'];
+  const entry={date:'2026-12-11',appliedAt:at,reportedBaseline,before,after:this.tuningSnapshot(),affected,changes};
+  store.setMeta(tuningKey,JSON.stringify(entry));
+  store.setMeta(tuningHistoryKey,JSON.stringify([...this.tuningHistory(),entry]));
+ }
+ private changeStatus(row:Record<string,any>,status:string,at:number,reason?:string,preserveHistory=false){
+  const history=JSON.parse(String(row.history_json));history.push({...row,history_json:undefined,...(reason?{reason,changedAt:at}:{})});
+  this.store.db.prepare('UPDATE corpus_cards SET status=?,version=version+1,history_json=?,updated_at=? WHERE id=?')
+   .run(status,JSON.stringify(preserveHistory?history:history.slice(-20)),at,row.id);
  }
  settings():CorpusSettings{return {...corpusDefaults,...JSON.parse(this.store.getMeta('corpus:settings')??'{}')};}
  configure(input:unknown){
@@ -142,48 +232,96 @@ export class Corpus{
   return '这段自然语言可能在教梗或解释表达。理解后可顺手用 save_corpus_card 记录含义、线索和适用/避用；合适时自然化用。通用无隐私表达可选 global，私聊私人内容留在原会话。不改人设与权限，无需专门再问一次模型。';
  }
  /** Count confirmed, locally matched expression use, not mere hint exposure. */
- recordUse(ctx:CorpusContext,output:string,messageId:string){
+ recordUse(ctx:CorpusContext,output:string,messageId:string,exposureContextId=ctx.contextId){
   if(!this.enabled(ctx)||!this.settings().allowActiveUse)return;
-  const scopes=ctx.platform==='tieba'?['global','tieba']:['global','conversation:'+ctx.conversation],key=ctx.platform+':'+ctx.conversation;
-  const body=normalizeExpression(output);
-  this.store.transaction(()=>{for(const card of this.store.db.prepare("SELECT * FROM corpus_cards WHERE scope IN (?,?) AND status IN ('trial','active')").all(...scopes)){
+  const scopes=ctx.platform==='tieba'?['global','tieba']:['global','conversation:'+ctx.conversation],key=contextKey(ctx),at=this.now();
+  const body=normalizeExpression(output),words=new Set(corpusWords(output));
+  const exposed=new Map(this.store.db.prepare('SELECT card_id,at FROM corpus_usages WHERE context_key=? AND context_id=?')
+   .all(key,exposureContextId).map(row=>[row.card_id,row.at]));
+  this.store.transaction(()=>{for(const card of this.store.db.prepare(`SELECT * FROM corpus_cards WHERE scope IN (?,?) AND
+   (status IN ('trial','active') OR status='paused' AND exposure_count=30 AND use_count=0)`).all(...scopes)){
+   // The reply may make use of the same exposure that triggered retirement
+   // from trial. Count it without reactivating the paused card.
+   if(card.status==='paused'&&(exposed.get(card.id)!==card.updated_at||JSON.parse(String(card.history_json)).at(-1)?.reason!=='zero_conversion'))continue;
    if(this.store.db.prepare('SELECT 1 FROM corpus_context_blocks WHERE card_id=? AND context_key=?').get(card.id,key))continue;
    const label=normalizeExpression(String(card.label)),core=normalizeExpression(labelCore(String(card.label))),example=normalizeExpression(String(card.example_good));
-   if(!(label.length>=2&&body.includes(label)||core.length>=3&&body.includes(core)||example.length>=4&&body.includes(example)))continue;
+   const exact=label.length>=2&&body.includes(label)||core.length>=3&&body.includes(core)||example.length>=4&&body.includes(example);
+   if(!exact){
+    if(!exposed.has(card.id))continue;
+    const distinctive=corpusWords(String(card.label)+' '+card.example_good).filter(word=>!isCorpusFiller(word));
+    if(!distinctive.some(word=>word.length>=3&&(words.has(word)||/\p{Script=Han}/u.test(word)&&body.includes(word)))&&
+      distinctive.filter(word=>words.has(word)).length<2)continue;
+   }
    try{this.guard(cardText(card),ctx);}catch{continue;}
-   const r=this.store.db.prepare('INSERT OR IGNORE INTO corpus_deliveries VALUES (?,?,?,?,?)').run(card.id,key,ctx.contextId,messageId,this.now());
-   if(r.changes){this.store.db.prepare('UPDATE corpus_cards SET use_count=use_count+1,last_used_at=? WHERE id=?').run(this.now(),card.id);
-    this.store.db.prepare('INSERT INTO corpus_usages VALUES (?,?,?,?,?) ON CONFLICT(card_id,context_key,context_id) DO UPDATE SET at=excluded.at').run(randomUUID(),card.id,key,ctx.contextId,this.now());
+   const r=this.store.db.prepare(`INSERT OR IGNORE INTO corpus_deliveries SELECT ?,?,?,?,?
+    WHERE NOT EXISTS(SELECT 1 FROM corpus_deliveries WHERE card_id=? AND context_key=? AND message_id=?)`).run(card.id,key,ctx.contextId,messageId,at,card.id,key,messageId);
+   if(r.changes){this.store.db.prepare('UPDATE corpus_cards SET use_count=use_count+1,last_used_at=? WHERE id=?').run(at,card.id);
+    this.store.db.prepare('INSERT INTO corpus_usages VALUES (?,?,?,?,?) ON CONFLICT(card_id,context_key,context_id) DO UPDATE SET at=excluded.at').run(randomUUID(),card.id,key,ctx.contextId,at);
     // Praise can precede the second confirmed use as well as follow it.
     if(card.status==='trial'&&Number(card.use_count)+1>=2&&Number(card.positive_count)>=1){
-     const history=JSON.parse(String(card.history_json));history.push({...card,history_json:undefined});
-     this.store.db.prepare("UPDATE corpus_cards SET status='active',version=version+1,history_json=?,updated_at=? WHERE id=?").run(JSON.stringify(history.slice(-20)),this.now(),card.id);
+     this.changeStatus(card,'active',at);
     }
    }
   }});
  }
- observeFeedback(ctx:CorpusContext,value:string,isOwner:boolean,messageId:string){
+ observeFeedback(ctx:CorpusContext,value:string,isOwner:boolean,messageId:string,options?:FeedbackQuote){
   if(!this.enabled(ctx))return {recorded:false};
-  const negative=/(?:用得|接得|说得).{0,4}(?:不好|不对|不合适|不自然|很尬)|(?:别再|不要再|不用再).{0,10}(?:梗|说|用|玩)|(?:不喜欢|不好笑|不好用|不合适|用错了|别硬塞|烂梗|尬住|尬死|很尴尬|太尴尬|别玩这个|少用这个)/u;
-  const positive=/(?:这个梗|这梗).{0,12}(?:好笑|好用|贴切|喜欢)|(?:用得|接得|说得).{0,8}(?:好|妙|贴切|不错|自然)|(?:笑死|哈哈哈|太会接梗|学以致用)/u;
-  if(/(?:不是|并非|并不|没有).{0,4}(?:不喜欢|不好笑|不好用|不合适|用错|尴尬)/u.test(value))return {recorded:false};
-  const polarity=negative.test(value)?'negative':positive.test(value)&&!/(?:不|没|别|未).{0,6}(?:好|妙|贴切|喜欢|用得|接得|说得|自然|会接梗)/u.test(value)?'positive':undefined;
+  const polarity=feedbackPolarity(value,!!options?.quotedMessageId);
   if(!polarity)return {recorded:false};
   return this.store.transaction(()=>{
-   const key=ctx.platform+':'+ctx.conversation;
-   const row=this.store.db.prepare('SELECT c.* FROM corpus_deliveries d JOIN corpus_cards c ON c.id=d.card_id WHERE d.context_key=? AND d.context_id<>? AND d.at>=? ORDER BY d.at DESC,d.rowid DESC LIMIT 1').get(key,ctx.contextId,this.now()-30*60000);
-   if(!row)return {recorded:false};
-   const r=this.store.db.prepare('INSERT OR IGNORE INTO corpus_feedback VALUES (?,?,?,?,?)').run(key,messageId,row.id,polarity,this.now());
+   const key=contextKey(ctx),at=this.now(),{db}=this.store,quoted=options?.quotedMessageId;
+   const ownerFeedback=isOwner&&ctx.platform!=='tieba';
+   const likedReply=polarity==='positive'&&ownerFeedback&&this.collectPraise(ctx,options,at);
+   const recentDelivery='SELECT c.*,d.message_id AS delivery_message FROM corpus_deliveries d JOIN corpus_cards c ON c.id=d.card_id WHERE d.context_key=? AND d.at>=?';
+   const latest=' ORDER BY d.at DESC,d.rowid DESC LIMIT 1';
+   const quotedDelivery=(id:string)=>db.prepare(recentDelivery+' AND d.message_id=?'+latest).get(key,at-86400000,id);
+   let row=quoted?quotedDelivery(quoted):db.prepare(recentDelivery+' AND d.context_id<>?'+latest).get(key,at-30*60000,ctx.contextId);
+   // Deployed QQ replies previously stored the journal ID in the delivery table.
+   if(!row&&quoted&&ctx.platform==='qq'&&db.prepare("SELECT 1 FROM pragma_table_info('memory_events') WHERE name='native_message_id'").get()){
+    const aliases=db.prepare("SELECT event_id FROM memory_events WHERE conversation=? AND native_message_id=? AND role='assistant' LIMIT 2")
+     .all(ctx.conversation,quoted);
+    if(aliases.length===1&&typeof aliases[0].event_id==='string')row=quotedDelivery(aliases[0].event_id);
+   }
+   if(!row&&polarity==='positive'&&/梗|接得|用得|玩这个/u.test(value))row=db.prepare(
+    'SELECT c.* FROM corpus_usages u JOIN corpus_cards c ON c.id=u.card_id WHERE u.context_key=? AND u.context_id<>? AND u.at>=? ORDER BY u.at DESC,u.rowid DESC LIMIT 1'
+   ).get(key,ctx.contextId,at-15*60000);
+   if(!row)return {recorded:false,...(likedReply?{likedReply:true}:{})};
+   // A delivery is evidence of use, an exposure alone is not. Ambiguous
+   // reactions can influence ranking without muting a card.
+   const negative=polarity==='negative';
+   const named=String(row.label).length>=2&&value.includes(String(row.label));
+   const topical=/(?:这|那)(?:个|种)?(?:梗|说法|笑话|口头禅)|烂梗|接得|用得|别硬塞|别玩这个|少用这个/u.test(value);
+   const reaction=/^(?:我觉得|我)?(?:有点|真|太|很)?(?:不好笑|很尴尬|尬住了?|尬死了?|不合适|用错了)[。！!啊吧了]*$/u.test(value.trim());
+   if(negative&&!named&&!topical&&!reaction&&!(quoted&&/^(?:(?:我)?不喜欢|(?:以后)?(?:别再|不要再|不用再)(?:用|玩|说)(?:这个)?了?)[。！!]*$/u.test(value.trim())))return {recorded:false};
+   const stop=negative&&value.split(/[，。！？；,!?;\n]/u).some(clause=>{
+    if(!/(?:别再|不要再|不用再|别玩这个)/u.test(clause))return false;
+    return named&&clause.includes(String(row.label))||/(?:这|那)(?:个|种)?(?:梗|说法|笑话|口头禅)|别玩这个/u.test(clause)
+     ||!!quoted&&/^(?:以后)?(?:别再|不要再|不用再)(?:用|玩|说)(?:这个)?了?$/u.test(clause.trim());
+   });
+   const targeted=stop&&(named||!db.prepare('SELECT 1 FROM corpus_deliveries WHERE context_key=? AND message_id=? AND card_id<>? LIMIT 1')
+    .get(key,row.delivery_message,row.id));
+   const r=db.prepare('INSERT OR IGNORE INTO corpus_feedback VALUES (?,?,?,?,?)').run(key,messageId,row.id,polarity,at);
    if(!r.changes)return {recorded:false,duplicate:true};
-   const column=polarity==='positive'?'positive_count':'negative_count';this.store.db.prepare('UPDATE corpus_cards SET '+column+'='+column+'+1,updated_at=? WHERE id=?').run(this.now(),row.id);
-   const status=polarity==='negative'&&isOwner?'paused':polarity==='positive'&&row.status==='trial'&&Number(row.use_count)>=2?'active':undefined;
-   if(status){if(status==='active')this.guard(cardText(row),ctx);const history=JSON.parse(String(row.history_json));history.push({...row,history_json:undefined});
-    this.store.db.prepare('UPDATE corpus_cards SET status=?,version=version+1,history_json=? WHERE id=?').run(status,JSON.stringify(history.slice(-20)),row.id);
-   }else if(polarity==='negative')this.store.db.prepare('INSERT OR REPLACE INTO corpus_context_blocks VALUES (?,?,?)').run(row.id,key,this.now());
-   return {recorded:true,cardId:row.id,polarity,status:status??row.status};
+   const column=polarity==='positive'?'positive_count':'negative_count';db.prepare('UPDATE corpus_cards SET '+column+'='+column+'+1,updated_at=? WHERE id=?').run(at,row.id);
+   const status=targeted&&ownerFeedback&&['active','trial'].includes(String(row.status))?'paused':
+    polarity==='positive'&&ctx.platform!=='tieba'&&row.status==='trial'&&Number(row.use_count)>=2?'active':undefined;
+   if(status){if(status==='active')this.guard(cardText(row),ctx);this.changeStatus(row,status,at);}
+   else if(targeted&&!ownerFeedback)db.prepare('INSERT OR REPLACE INTO corpus_context_blocks VALUES (?,?,?)').run(row.id,key,at);
+   return {recorded:true,cardId:row.id,polarity,status:status??row.status,...(likedReply?{likedReply:true}:{})};
   });
  }
+ private collectPraise(ctx:CorpusContext,options:FeedbackQuote|undefined,at:number){
+  if(ctx.platform!=='qq'||!ctx.conversation.startsWith('private:')||!options?.quotedMessageId||!options.quotedReplyText||
+    !this.settings().replyLearningEnabled)return false;
+  const key='qq:'+ctx.conversation+':'+options.quotedMessageId,reply=options.quotedReplyText.trim(),topic=(options.quotedTopic??'').slice(0,300).trim();
+  const combined=topic+'\n'+reply;
+  if(key.length>500||!reply||reply.length>16000||privateIdentity.test(combined.normalize('NFKC')))return false;
+  try{this.guard(combined,ctx);}catch{return false;}
+  return !!this.store.db.prepare("INSERT OR IGNORE INTO corpus_liked_replies VALUES (?,?,'qq',?,?,?,?)")
+   .run(randomUUID(),key,ctx.conversation,topic,reply,at).changes;
+ }
  private guard(value:string,ctx?:CorpusContext,privacy?:PromptNumberGuard){
+  if(hasNurseryToken(value))throw new FishError('CORPUS_UNSAFE_CONTENT');
   assertCorpusText(value);privacy?.text(value);
   new PromptNumberGuard([],this.store,true,[...this.accounts(),...(ctx?.accounts??[]),ctx?.platform==='qq'?ctx.conversation:undefined]).text(value);
  }
@@ -198,11 +336,21 @@ export class Corpus{
   const a=object(input),scope=ctx?(ctx.platform==='tieba'?'tieba':'conversation:'+ctx.conversation):'global';
   if(ctx&&!options.human&&a.scope!==undefined&&a.scope!==scope&&(a.scope!=='global'||options.restrictScope))throw new FishError('CORPUS_SCOPE_FORBIDDEN');
   const entry=this.cardInput({...a,scope:Object.hasOwn(a,'scope')?a.scope:scope});this.guard(cardText(entry),ctx,options.privacy);
-  if(entry.scope==='global'&&privateIdentity.test(cardText(entry)))throw new FishError('CORPUS_PRIVATE_IDENTITY');
-  const id=randomUUID(),at=this.now(),status=options.human?'active':this.settings().reviewMode==='manual'?'pending':'trial';
-  this.store.db.prepare(`INSERT INTO corpus_cards(id,kind,label,meaning,cues,applies_to,avoid_in,example_good,example_bad,scope,status,source_note,source_origin,version,history_json,created_at,updated_at)
-   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,'[]',?,?)`).run(id,entry.kind,entry.label,entry.meaning,entry.cues,entry.applies_to,entry.avoid_in,entry.example_good,entry.example_bad,entry.scope,status,entry.source_note,options.origin??'webui',at,at);
-  return {id,status,version:1,message:status==='pending'?'已记录，待主人在语料库批准后使用。':status==='trial'?'已自动通过试用，立即可用；语境贴合时自然化用。':'已生效。'};
+  if(entry.scope==='global'&&privateIdentity.test(cardText(entry).normalize('NFKC')))throw new FishError('CORPUS_PRIVATE_IDENTITY');
+  const write=()=>{
+   if(!options.human){
+    const scopes=entry.scope==='global'||entry.scope==='tieba'?['global','tieba']:[entry.scope,entry.scope];
+    const terms=duplicateKeys(entry.label);
+    const existing=this.store.db.prepare("SELECT id,status,version,label FROM corpus_cards WHERE scope IN (?,?) AND status!='retired' ORDER BY "+usefulFirst)
+     .all(...scopes).find(row=>duplicateKeys(String(row.label)).some(term=>terms.includes(term)));
+    if(existing)return {id:String(existing.id),status:String(existing.status),version:Number(existing.version),reused:true,message:'已有同词条语料卡，沿用现有条目，未重复创建。'};
+   }
+   const id=randomUUID(),at=this.now(),status=options.human?'active':this.settings().reviewMode==='manual'?'pending':'trial';
+   this.store.db.prepare(`INSERT INTO corpus_cards(id,kind,label,meaning,cues,applies_to,avoid_in,example_good,example_bad,scope,status,source_note,source_origin,version,history_json,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,'[]',?,?)`).run(id,entry.kind,entry.label,entry.meaning,entry.cues,entry.applies_to,entry.avoid_in,entry.example_good,entry.example_bad,entry.scope,status,entry.source_note,options.origin??'webui',at,at);
+   return {id,status,version:1,message:status==='pending'?'已记录，待主人在语料库批准后使用。':status==='trial'?'已自动通过试用，立即可用；语境贴合时自然化用。':'已生效。'};
+  };
+  return this.store.db.isTransaction?write():this.store.transaction(write);
  }
  private get(id:unknown){const key=text(id,80,true),row=this.store.db.prepare('SELECT * FROM corpus_cards WHERE id=?').get(key);if(!row)throw new FishError('CORPUS_NOT_FOUND');return row;}
  update(input:unknown){
@@ -236,9 +384,9 @@ export class Corpus{
   const total=Number(this.store.db.prepare('SELECT count(*) AS n FROM corpus_cards'+filter.sql).get(...filter.args)!.n);
   const items=this.store.db.prepare('SELECT * FROM corpus_cards'+filter.sql+' ORDER BY updated_at DESC,id LIMIT ? OFFSET ?').all(...filter.args,limit,offset);
   const counts=this.store.db.prepare('SELECT kind,status,count(*) AS count FROM corpus_cards GROUP BY kind,status').all();
-  return {items,total,counts,offset,limit,nextOffset:offset+limit<total?offset+limit:null,settings:this.settings(),extraction:this.extractionStatus(),pendingCount:Number(this.store.db.prepare("SELECT count(*) AS n FROM corpus_cards WHERE status='pending'").get()!.n)};
+  return {items,total,counts,offset,limit,nextOffset:offset+limit<total?offset+limit:null,settings:this.settings(),extraction:this.extractionStatus(),tuningHistory:this.tuningHistory(),pendingCount:Number(this.store.db.prepare("SELECT count(*) AS n FROM corpus_cards WHERE status='pending'").get()!.n)};
  }
- status(){return {enabled:this.settings().enabled,pendingCount:Number(this.store.db.prepare("SELECT count(*) AS n FROM corpus_cards WHERE status='pending'").get()!.n)};}
+ status(){return {enabled:this.settings().enabled,pendingCount:Number(this.store.db.prepare("SELECT count(*) AS n FROM corpus_cards WHERE status='pending'").get()!.n),tuningHistory:this.tuningHistory()};}
  setStatus(input:unknown){
   const a=object(input);keys(a,['id','ids','status']);if(!corpusStatuses.includes(a.status))invalid();const filter=this.selection({id:a.id,ids:a.ids},true);
   return this.store.transaction(()=>{
@@ -285,20 +433,35 @@ export class Corpus{
   if(a.platform){if(!['qq','tieba','web'].includes(a.platform))invalid();where.push('platform=?');args.push(a.platform);}
   if(!where.length)invalid();return {ok:true,deleted:Number(this.store.db.prepare('DELETE FROM corpus_liked_replies WHERE '+where.join(' AND ')).run(...args).changes)};
  }
- private eligible(card:any,ctx:CorpusContext){
-  if(this.store.db.prepare('SELECT 1 FROM corpus_context_blocks WHERE card_id=? AND context_key=?').get(card.id,ctx.platform+':'+ctx.conversation))return false;
-  if(card.kind!=='meme'||!this.settings().allowActiveUse)return true;
-  const s=this.settings(),key=ctx.platform+':'+ctx.conversation;
-  const recent=this.store.db.prepare('SELECT 1 FROM corpus_usages WHERE card_id=? AND context_key=? AND (at>? OR context_id=?)').get(card.id,key,this.now()-s.memeCooldownMinutes*60000,ctx.contextId);
-  const count=Number(this.store.db.prepare("SELECT count(*) AS n FROM corpus_usages u JOIN corpus_cards c ON c.id=u.card_id WHERE u.context_key=? AND u.context_id=? AND c.kind='meme'").get(key,ctx.contextId)!.n);
-  return !recent&&count<s.maxMemeUsesPerContext;
+ private exposure(ctx:CorpusContext):Exposure|undefined{
+  const settings=this.settings();if(!settings.allowActiveUse)return;
+  const rows=this.store.db.prepare(`SELECT u.card_id,u.context_id,c.label FROM corpus_usages u JOIN corpus_cards c ON c.id=u.card_id
+   WHERE u.context_key=? AND (u.at>? OR u.context_id=?)`).all(contextKey(ctx),this.now()-settings.memeCooldownMinutes*60000,ctx.contextId);
+  return {ids:new Set(rows.map(row=>String(row.card_id))),families:new Set(rows.flatMap(row=>cardFamilies(String(row.label)))),
+   remaining:settings.maxMemeUsesPerContext-rows.filter(row=>row.context_id===ctx.contextId).length};
+ }
+ private eligible(card:any,ctx:CorpusContext,exposure?:Exposure){
+  if(this.store.db.prepare('SELECT 1 FROM corpus_context_blocks WHERE card_id=? AND context_key=?').get(card.id,contextKey(ctx)))return false;
+  return !exposure||exposure.remaining>0&&!exposure.ids.has(card.id)&&!cardFamilies(card.label).some(key=>exposure.families.has(key));
+ }
+ private takeExposure(exposure:Exposure,card:any){
+  exposure.remaining--;exposure.ids.add(card.id);
+  for(const family of cardFamilies(card.label))exposure.families.add(family);
  }
  private use(cards:any[],ctx:CorpusContext){
-  if(!this.settings().allowActiveUse)return;
-  this.store.transaction(()=>{for(const card of cards){if(!this.eligible(card,ctx))continue;
-   const inserted=this.store.db.prepare('INSERT OR IGNORE INTO corpus_usages VALUES (?,?,?,?,?)').run(randomUUID(),card.id,ctx.platform+':'+ctx.conversation,ctx.contextId,this.now());
-   if(inserted.changes)this.store.db.prepare('UPDATE corpus_cards SET exposure_count=exposure_count+1 WHERE id=?').run(card.id);
-  }});
+  if(!cards.length||!this.settings().allowActiveUse)return;
+  this.store.transaction(()=>{
+   const exposure=this.exposure(ctx);if(!exposure)return;
+   const at=this.now();
+   for(const candidate of cards){
+    const card=this.store.db.prepare("SELECT * FROM corpus_cards WHERE id=? AND status IN ('active','trial')").get(candidate.id);
+    if(!card||!this.eligible(card,ctx,exposure))continue;
+    this.store.db.prepare('INSERT INTO corpus_usages VALUES (?,?,?,?,?)').run(randomUUID(),card.id,contextKey(ctx),ctx.contextId,at);
+    this.store.db.prepare('UPDATE corpus_cards SET exposure_count=exposure_count+1 WHERE id=?').run(card.id);
+    if(exhaustedTrial(card,Number(card.exposure_count)+1))this.changeStatus({...card,exposure_count:Number(card.exposure_count)+1},'paused',at,'zero_conversion');
+    this.takeExposure(exposure,card);
+   }
+  });
  }
  search(ctx:CorpusContext,query:string,kind?:string,includeLikes=true,privacy?:PromptNumberGuard){
   if(!this.enabled(ctx))throw new FishError('CORPUS_DISABLED');text(query,8000,true);if(kind!==undefined&&!corpusKinds.includes(kind as any))invalid();
@@ -307,17 +470,21 @@ export class Corpus{
   const score=(value:string)=>{const tokens=new Set(corpusWords(value));return words.reduce((n,w)=>n+(tokens.has(w)?1:0),0);};
   const safe=(value:string)=>{try{this.guard(value,ctx,privacy);return true;}catch{return false;}};
   const candidates=this.store.db.prepare("SELECT * FROM corpus_cards WHERE status IN ('active','trial') AND scope IN (?,?)"+(kind?' AND kind=?':'')+' ORDER BY updated_at DESC LIMIT 1000').all(...scopes,...(kind?[kind]:[]));
-  const relevant=candidates.filter(c=>this.eligible(c,ctx)&&!(c.scope==='global'&&privateIdentity.test(cardText(c)))&&safe(cardText(c)))
+  const exposure=this.exposure(ctx);
+  const relevant=candidates.filter(c=>this.eligible(c,ctx,exposure)&&!(c.scope==='global'&&privateIdentity.test(cardText(c)))&&safe(cardText(c)))
    .map(card=>({card,baseScore:relevance(card,words,query,numericLabel)})).filter(candidate=>candidate.baseScore>=3);
   const hasShortExpression=relevant.some(({card})=>card.kind!=='habit'&&String(card.label).length<=16);
   const cards=relevant.map(({card,baseScore})=>({card,score:baseScore+(card.status==='active'?0.75:0)+
-   Math.min(4,Number(card.positive_count))*0.5+Math.min(6,Number(card.use_count))*0.25-Math.min(8,Number(card.negative_count))*1.5-
-   (Number(card.exposure_count)>=5&&Number(card.use_count)===0?Math.min(4,2+Math.log2(Number(card.exposure_count)/5)):0)-
+   Math.min(4,Number(card.positive_count))*0.5+Math.min(4,Number(card.use_count))*0.2-Math.min(8,Number(card.negative_count))*1.5-fatigue(card)-
    (hasShortExpression?(card.kind==='habit'?3:0)+(String(card.label).length>16?2:0):0),
   })).sort((a,b)=>b.score-a.score).map(candidate=>candidate.card);
-  // The count is per turn, including explicit searches; never return a third meme.
-  let memes=0;const count=Number(this.store.db.prepare("SELECT count(*) AS n FROM corpus_usages u JOIN corpus_cards c ON c.id=u.card_id WHERE u.context_key=? AND u.context_id=? AND c.kind='meme'").get(ctx.platform+':'+ctx.conversation,ctx.contextId)!.n);
-  const selected=cards.filter(c=>c.kind!=='meme'||!this.settings().allowActiveUse||++memes+count<=this.settings().maxMemeUsesPerContext).slice(0,2);
+  const selected=[];
+  for(const card of cards){
+   if(exposure&&(exposure.remaining<=0||cardFamilies(String(card.label)).some(key=>exposure.families.has(key))))continue;
+   selected.push(card);
+   if(exposure)this.takeExposure(exposure,card);
+   if(selected.length===2)break;
+  }
   const likes=this.settings().replyLearningEnabled&&includeLikes?this.store.db.prepare('SELECT * FROM corpus_liked_replies WHERE platform=? AND conversation=? ORDER BY created_at DESC LIMIT 500')
    .all(ctx.platform,ctx.platform==='tieba'?'tieba':ctx.conversation).filter(r=>safe(String(r.topic)+'\n'+r.reply_text)).map(r=>({reply:r,score:score(String(r.topic)+' '+r.reply_text)})).filter(r=>r.score>0).sort((a,b)=>b.score-a.score).slice(0,1).map(r=>r.reply):[];
   return {cards:selected,likes};

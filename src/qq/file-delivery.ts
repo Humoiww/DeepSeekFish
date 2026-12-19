@@ -26,7 +26,7 @@ export async function sendCatalogFile(root:string,store:Store,transport:Transpor
  const prior=store.db.prepare("SELECT result,diagnostic FROM qq_file_deliveries WHERE id=? OR (conversation=? AND file_id=? AND mode=? AND state='unconfirmed') ORDER BY created DESC LIMIT 1").get(key,message.group,fileId,mode) as any;
  if(prior){if(prior.diagnostic)options.diagnostic?.(JSON.parse(prior.diagnostic));return {...JSON.parse(prior.result),reused:true};}
  options.signal?.throwIfAborted();options.guard?.();
- let result:Record<string,any>={fileId,...(file.ref?{ref:file.ref}:{}),name:file.name,bytes:original.length,mode,deliveryStatus:'unconfirmed',retryScheduled:false};
+ let result:Record<string,any>={fileId,...(file.kind==='image'&&mode==='file'?{imageFile:true}:{}),...(file.ref?{ref:file.ref}:{}),name:file.name,bytes:original.length,mode,deliveryStatus:'unconfirmed',retryScheduled:false};
  store.db.prepare("INSERT INTO qq_file_deliveries VALUES (?,?,?,?,?,'unconfirmed',?,NULL,?)").run(key,message.group,fileId,mode,message.id,JSON.stringify(result),Date.now());
  store.audit('qq-file-send',message.group,JSON.stringify({...result,phase:'dispatch_started',messageId:message.id}));
  let diagnostic:Record<string,any>|undefined,dispatched=false;
